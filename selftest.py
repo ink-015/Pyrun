@@ -12,6 +12,7 @@ import math
 import os
 import sys
 import tempfile
+import time
 
 import pygame
 
@@ -3319,26 +3320,87 @@ def test_m10_record(app):
     _check(u"禁用时角标不画也不崩",
            r0.draw_badge(app.screen) is None)
 
+    cv2, _ = record_mod._codec()
     tmp = tempfile.mkdtemp(prefix="pyrun_rec_")
-    # fps 拉到极大：截帧节流是按墙钟算的，测试里不该为了拿几帧去 sleep
-    rec = record_mod.Recorder(fps=1e6, root=tmp)
+    # fps 拉到 200：截帧节流是按墙钟算的，测试里不该为了拿几帧去 sleep 一秒。
+    # 但也别拉到 1e6——那个帧率写进 mp4 容器里，VideoWriter 会直接拒绝开。
+    rec = record_mod.Recorder(fps=200.0, root=tmp)
     _check(u"能开始录制", rec.toggle() is True and rec.recording)
     for _ in range(3):
+        time.sleep(0.006)
         rec.capture(app.screen)
-    _check(u"三帧都落盘", rec.frames == 3, u"frames=%d" % rec.frames)
-    files = sorted(os.listdir(rec.dir))
-    _check(u"文件名补零到五位", files == ["f00000.png", "f00001.png",
-                                          "f00002.png"], u"%s" % (files,))
-    saved = os.path.join(rec.dir, files[0])
-    img = pygame.image.load(saved)
-    _check(u"存的是缩小一半多的图",
-           img.get_width() < config.WIDTH and img.get_height() < config.HEIGHT,
-           u"%dx%d" % img.get_size())
+    _check(u"三帧都记上数", rec.frames == 3, u"frames=%d" % rec.frames)
+
+    # 有编码器就直接出 mp4——这是交付环境的常态，也是"找不到视频"的解法
+    if cv2 is not None:
+        _check(u"有 cv2 时录成 mp4", rec.mode == "mp4", u"mode=%s" % rec.mode)
+        _check(u"mp4 路径带扩展名", rec.path.endswith(".mp4"), rec.path)
+    else:
+        _check(u"没 cv2 时退回 PNG 序列", rec.mode == "png", rec.mode)
+        _check(u"PNG 目录已建好", os.path.isdir(rec.path), rec.path)
+
     rec.draw_badge(app.screen)
     _check(u"录制中角标能画", True, u"已绘制")
     d = rec.toggle()
     _check(u"再按 F9 收工", d is False and not rec.recording)
-    _check(u"收工时给出帧数", u"3 帧" in rec.summary(), rec.summary())
+    _check(u"收工时给出帧数", u"3 帧" in rec.describe(), rec.describe())
+
+    if rec.mode == "mp4":
+        _check(u"收工后 mp4 真的存在", os.path.exists(rec.path), rec.path)
+        size = os.path.getsize(rec.path)
+        # release 写过文件尾才有这么大；只 create 没 release 是个空壳
+        _check(u"mp4 里有内容", size > 2000, u"%d 字节" % size)
+        with open(rec.path, "rb") as fh:
+            head = fh.read(12)
+        _check(u"mp4 文件头是 ftyp", b"ftyp" in head, u"%r" % head)
+        cap = cv2.VideoCapture(rec.path)
+        got = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+        gw = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+        cap.release()
+        _check(u"回读帧数与录制帧数一致", got == 3, u"回读 %d" % got)
+        _check(u"回读尺寸是 2/3", gw == int(config.WIDTH * 2 / 3), u"%d" % gw)
+    else:
+        files = sorted(os.listdir(rec.path))
+        _check(u"文件名补零到五位", files == ["f00000.png", "f00001.png",
+                                              "f00002.png"], u"%s" % (files,))
+        img = pygame.image.load(os.path.join(rec.path, files[0]))
+        _check(u"存的是缩小一半多的图",
+               img.get_width() < config.WIDTH
+               and img.get_height() < config.HEIGHT,
+               u"%dx%d" % img.get_size())
+
+    # 有 cv2 的环境也要走一遍"没有 cv2"的路：这是另一台机器上的常态，
+    # 不能等到人家按下 F9 才发现退路是坏的。
+    keep = list(record_mod._CODEC)
+    record_mod._CODEC[:] = [None, None]
+    try:
+        r1 = record_mod.Recorder(fps=1e6, root=tmp)
+        r1.start()
+        r1.capture(app.screen)
+        r1.stop()
+        _check(u"屏蔽编码器后退回 PNG", r1.mode == "png" and r1.frames == 1,
+               u"mode=%s frames=%d" % (r1.mode, r1.frames))
+        _check(u"退路的提示指路 encode_rec",
+               u"encode_rec" in r1.describe(), r1.describe())
+    finally:
+        record_mod._CODEC[:] = keep
+
+    # 开始两次不该开出两个文件
+    r2 = record_mod.Recorder(fps=1e6, root=tmp)
+    r2.start()
+    p2 = r2.path
+    _check(u"录制中再按 F9 不会重开", r2.start() is False and r2.path == p2)
+    r2.stop()
+    r2.stop()                      # 重复收工：不能因为 writer 已经是 None 就崩
+    _check(u"重复收工安全", r2._writer is None)
+
+    # 根目录写不了（拿一个已存在的文件当目录）：要报错而不是抛异常
+    bad = os.path.join(tmp, "not_a_dir")
+    with open(bad, "wb") as fh:
+        fh.write(b"x")
+    r3 = record_mod.Recorder(fps=1e6, root=bad)
+    _check(u"根目录不可用时开始失败但不抛异常",
+           r3.start() is False and not r3.recording and r3._error)
 
     # 节流：fps=1 时连按两帧只该存一张
     rec2 = record_mod.Recorder(fps=1.0, root=tmp)

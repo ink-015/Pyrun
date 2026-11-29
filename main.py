@@ -24,7 +24,8 @@ M3 内容：关卡文件（world.py + levels/l1.txt）、相机跟随、HUD 与�
     python main.py --smoke-m10     界面四张图：主菜单（四项）/ 设置 / 音量归零 / 连跑结算
     python main.py --smoke-fx      M10 粒子两张图：落地扬尘 / 死亡碎块
     python main.py --no-audio      不开音效与音乐（排查"没声音"是设备问题还是接入问题）
-    （游戏内 F9 录屏，停止后按终端提示跑 tools/encode_rec.py 合成 MP4）
+    （游戏内 F9 开录 / 再按收工，直接落一个 docs/rec/*.mp4；没有 cv2 的
+      环境落 PNG 序列，事后跑 tools/encode_rec.py 合成）
     python main.py --level l2      直接进入指定关卡（文件名不含 .txt）
     python main.py --smoke-assets  渲染 M0 素材验证画面并截图
     python main.py --smoke-anim    按游戏内比例摊开所有角色帧，核对锚点
@@ -79,8 +80,11 @@ class App(object):
         # 累计值必须活过场景切换。见 scenes.start_run。
         self.run_state = None
         # 录屏（F9）。禁用实例的理由同 audio/music：自检与截图脚本不该
-        # 因为少一行初始化就炸，也不该往 docs/rec 里堆 PNG。
+        # 因为少一行初始化就炸，也不该往 docs/rec 里堆文件。
         self.recorder = record_mod.Recorder(enabled=False)
+        # 屏幕底部的一句话提示（录完告诉你存哪儿了）。放在 App 上是图省事：
+        # 提示不属于任何一个场景，玩家在菜单里按 F9 也该看得见。
+        self.toast = (u"", 0.0)
         self.running = True
 
     def quit(self):
@@ -314,6 +318,24 @@ def _pick_level(argv):
     if not name.endswith(".txt"):
         name += ".txt"
     return os.path.join(config.LEVEL_DIR, name)
+
+
+def draw_toast(surface, text):
+    """底部居中的提示条。只在录屏收工时用，所以没做动画，也没进 ui 模块。"""
+    f, _ = assets.font(14)
+    lines = [f.render(ln, True, (52, 48, 44)) for ln in text.split("\n")]
+    pad = 10
+    w = max(img.get_width() for img in lines) + pad * 2
+    h = sum(img.get_height() for img in lines) + pad * 2 - 4
+    box = pygame.Rect(0, 0, w, h)
+    box.centerx = surface.get_width() // 2
+    box.bottom = surface.get_height() - 22
+    pygame.draw.rect(surface, (252, 249, 240), box)
+    pygame.draw.rect(surface, (150, 140, 120), box, 1)
+    y = box.top + pad
+    for img in lines:
+        surface.blit(img, (box.centerx - img.get_width() // 2, y))
+        y += img.get_height() - 4
 
 
 def main():
@@ -1051,12 +1073,19 @@ def main():
         for ev in pygame.event.get():
             if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F9:
                 on = app.recorder.toggle()
-                print(u" 录屏     : %s" % (app.recorder.summary() if on
-                                           else u"停止，%d 帧存到 %s" % (
-                                               app.recorder.frames,
-                                               app.recorder.dir)))
                 if on:
+                    print(u" 录屏     : 开始，%s" % app.recorder.summary())
                     app.recorder.capture(screen)
+                else:
+                    text = app.recorder.describe()
+                    if app.recorder.frames:
+                        print(u" 录屏     : 已保存 %s" % text)
+                        # 控制台会随着全屏游戏被埋掉，所以再说一遍在画面上：
+                        # "找不到视频"就是这么来的——只印在终端里等于没印。
+                        app.toast = (u"录屏已保存\n%s" % text,
+                                     time.time() + 4.0)
+                    else:
+                        print(u" 录屏     : 这次没录到画面")
                 continue
             events.append(ev)
         app.scenes.handle_events(events)
@@ -1076,6 +1105,11 @@ def main():
         app.scenes.draw(screen)
         app.recorder.capture(screen)
         app.recorder.draw_badge(screen)
+        if app.toast[0]:
+            if time.time() < app.toast[1]:
+                draw_toast(screen, app.toast[0])
+            else:
+                app.toast = (u"", 0.0)
         pygame.display.flip()
 
         if show_fps:
@@ -1085,12 +1119,11 @@ def main():
                       % (clock.get_fps(), app.scenes.current_name))
                 fps_timer = 0.0
 
+    # 直接关窗口也会走到这儿：没 release 的 mp4 是没有文件尾的，播放器
+    # 打开就是"损坏"。所以录到一半退游戏，也得先把录屏收干净。
     if app.recorder.recording or app.recorder.frames:
         app.recorder.stop()
-        print(u" 录屏     : %s" % app.recorder.summary())
-        if app.recorder.dir and app.recorder.frames:
-            print(u"           合成视频：python tools/encode_rec.py %s"
-                  % app.recorder.dir)
+        print(u" 录屏     : 已保存 %s" % app.recorder.describe())
 
     pygame.quit()
     return 0
