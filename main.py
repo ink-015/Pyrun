@@ -21,9 +21,10 @@ M3 内容：关卡文件（world.py + levels/l1.txt）、相机跟随、HUD 与�
     python main.py --smoke-m7      第 5 关：踩怪 / 刺轮 / 荡锤 / 空中伞四张图
     python main.py --smoke-m8      第 6 关：伪装砖 / 落刺 / 突墙 / 二连石四张图
     python main.py --smoke-m9      界面四张图：主菜单 / 选关 / 暂停 / 结算
-    python main.py --smoke-m10     界面三张图：主菜单（四项）/ 设置 / 音效音乐都调到 0
+    python main.py --smoke-m10     界面四张图：主菜单（四项）/ 设置 / 音量归零 / 连跑结算
     python main.py --smoke-fx      M10 粒子两张图：落地扬尘 / 死亡碎块
     python main.py --no-audio      不开音效与音乐（排查"没声音"是设备问题还是接入问题）
+    （游戏内 F9 录屏，停止后按终端提示跑 tools/encode_rec.py 合成 MP4）
     python main.py --level l2      直接进入指定关卡（文件名不含 .txt）
     python main.py --smoke-assets  渲染 M0 素材验证画面并截图
     python main.py --smoke-anim    按游戏内比例摊开所有角色帧，核对锚点
@@ -44,6 +45,7 @@ import pygame
 import assets
 import audio as audio_mod
 import music as music_mod
+import record as record_mod
 import compat
 import config
 import levels_catalog
@@ -72,6 +74,13 @@ class App(object):
         # 背景音乐。同样先给一个禁用实例：自检与截图脚本 new App() 时
         # 不该去开音频设备，也不该因为少这行在场景里抛 AttributeError。
         self.music = music_mod.Music(enabled=False)
+        # 连续挑战的累计成绩（连了几关 / 总用时 / 总死亡）。
+        # 放在 App 上而不是 GameScene 上：换关时 GameScene 会整个重建，
+        # 累计值必须活过场景切换。见 scenes.start_run。
+        self.run_state = None
+        # 录屏（F9）。禁用实例的理由同 audio/music：自检与截图脚本不该
+        # 因为少一行初始化就炸，也不该往 docs/rec 里堆 PNG。
+        self.recorder = record_mod.Recorder(enabled=False)
         self.running = True
 
     def quit(self):
@@ -345,6 +354,10 @@ def main():
         enabled=(not readonly) and "--no-audio" not in sys.argv,
         volume=app.save.get_setting("music") / 10.0)
     print(u" 音乐     :", app.music.status)
+    # 录屏只在真实游戏里开：--smoke* / --selftest 是只读的，往里写几百张
+    # PNG 只会把仓库撑大，而它们本来就要自己截图。
+    app.recorder = record_mod.Recorder(enabled=not readonly)
+    print(u" 录屏     :", u"F9 开关" if not readonly else u"只读模式，已关闭")
     app.scenes = scenes.SceneManager(app)
     app.scenes.register("menu", scenes.MenuScene)
     app.scenes.register("select", scenes.LevelSelectScene)
@@ -856,6 +869,41 @@ def main():
         sc.draw(screen)
         pygame.display.flip()
         print(" 截图   :", save_screenshot(screen, "m10_settings_mute.png"))
+
+        # 第四张：带"连续挑战"成绩的结算面板。前两关用真实的 die() 与
+        # _accumulate_run() 走一遍，不手写 run_state——截图要能证明累加
+        # 逻辑确实接在通关上，而不是画了个数。
+        # 先清掉磁盘上那份真实进度：截图里的"全部通关"应该是这一趟连跑
+        # 走出来的，不是从 save.json 里读来的 6/6。
+        app.save.levels = {}
+        app.run_state = scenes.start_run(app, "l1")
+        for key, spent, coins, deaths in (("l1", 21.5, 9, 2), ("l2", 23.7, 12, 3)):
+            app.level_path = levels_catalog.path_of(key)
+            app.scenes.goto("game")
+            app.scenes.update(config.FIXED_DT)   # goto 是延迟切换，得走一帧
+            s = app.scenes.current
+            for _ in range(deaths):
+                s.death_timer = 0.0
+                s.die(u"截图用死亡")
+            s.world.taken_coins = coins
+            s.level_time = spent
+            s._accumulate_run()
+        app.level_path = levels_catalog.path_of("l3")
+        app.scenes.goto("game")
+        app.scenes.update(config.FIXED_DT)
+        s3 = app.scenes.current
+        s3.world.taken_coins = 8
+        s3.level_time = 18.2
+        g = s3.world.goal_zone
+        s3.player.teleport(g.centerx - s3.player.WIDTH // 2,
+                           g.centery - s3.player.HEIGHT // 2)
+        s3._post_physics()
+        s3.invuln = 0.0
+        app.scenes.draw(screen)
+        pygame.display.flip()
+        print(u" 结算     : goal=%s %s"
+              % (s3.goal_reached, scenes.run_summary(app.run_state)))
+        print(" 截图   :", save_screenshot(screen, "m10_run.png"))
         pygame.quit()
         return 0
 
@@ -997,7 +1045,21 @@ def main():
 
     while app.running:
         frame_ms = clock.tick(config.FPS)
-        app.scenes.handle_events(pygame.event.get())
+        # F9 必须在场景之前拦下来：它属于"整个程序"而不是某一个界面，
+        # 交给场景处理就得在菜单/选关/设置/游戏里各写一遍。
+        events = []
+        for ev in pygame.event.get():
+            if ev.type == pygame.KEYDOWN and ev.key == pygame.K_F9:
+                on = app.recorder.toggle()
+                print(u" 录屏     : %s" % (app.recorder.summary() if on
+                                           else u"停止，%d 帧存到 %s" % (
+                                               app.recorder.frames,
+                                               app.recorder.dir)))
+                if on:
+                    app.recorder.capture(screen)
+                continue
+            events.append(ev)
+        app.scenes.handle_events(events)
         if not app.running:
             break
 
@@ -1012,6 +1074,8 @@ def main():
             steps += 1
 
         app.scenes.draw(screen)
+        app.recorder.capture(screen)
+        app.recorder.draw_badge(screen)
         pygame.display.flip()
 
         if show_fps:
@@ -1020,6 +1084,13 @@ def main():
                 print(" FPS    : %.1f  (场景 %s)"
                       % (clock.get_fps(), app.scenes.current_name))
                 fps_timer = 0.0
+
+    if app.recorder.recording or app.recorder.frames:
+        app.recorder.stop()
+        print(u" 录屏     : %s" % app.recorder.summary())
+        if app.recorder.dir and app.recorder.frames:
+            print(u"           合成视频：python tools/encode_rec.py %s"
+                  % app.recorder.dir)
 
     pygame.quit()
     return 0

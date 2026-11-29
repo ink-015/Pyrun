@@ -16,3 +16,8 @@ save.corrupt.json
 
 # 本地工作区记忆（WorkBuddy），不进仓库
 .workbuddy/
+
+# 录屏产物：F9 录的 PNG 序列与合成好的视频，几 MB 起，不进仓库
+docs/rec/
+*.mp4
+*.gif

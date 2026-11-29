@@ -10,6 +10,7 @@ M2 物理部分是纯逻辑，只操作 Player + Rect，不读键盘、不画图
 
 import math
 import os
+import sys
 import tempfile
 
 import pygame
@@ -23,6 +24,7 @@ import fx as fx_mod
 import io_utils
 import levels_catalog
 import music as music_mod
+import record as record_mod
 import player
 import save as save_mod
 import scenes
@@ -3307,6 +3309,155 @@ class _MusicRecorder(object):
         return False
 
 
+def test_m10_record(app):
+    _section(u"M10.1 录屏")
+
+    # 禁用时一切都是空操作（截图与自检用的就是这种实例）
+    r0 = record_mod.Recorder(enabled=False)
+    _check(u"禁用时 F9 无效", r0.toggle() is False and not r0.recording)
+    _check(u"禁用时不截帧", r0.capture(app.screen) is False)
+    _check(u"禁用时角标不画也不崩",
+           r0.draw_badge(app.screen) is None)
+
+    tmp = tempfile.mkdtemp(prefix="pyrun_rec_")
+    # fps 拉到极大：截帧节流是按墙钟算的，测试里不该为了拿几帧去 sleep
+    rec = record_mod.Recorder(fps=1e6, root=tmp)
+    _check(u"能开始录制", rec.toggle() is True and rec.recording)
+    for _ in range(3):
+        rec.capture(app.screen)
+    _check(u"三帧都落盘", rec.frames == 3, u"frames=%d" % rec.frames)
+    files = sorted(os.listdir(rec.dir))
+    _check(u"文件名补零到五位", files == ["f00000.png", "f00001.png",
+                                          "f00002.png"], u"%s" % (files,))
+    saved = os.path.join(rec.dir, files[0])
+    img = pygame.image.load(saved)
+    _check(u"存的是缩小一半多的图",
+           img.get_width() < config.WIDTH and img.get_height() < config.HEIGHT,
+           u"%dx%d" % img.get_size())
+    rec.draw_badge(app.screen)
+    _check(u"录制中角标能画", True, u"已绘制")
+    d = rec.toggle()
+    _check(u"再按 F9 收工", d is False and not rec.recording)
+    _check(u"收工时给出帧数", u"3 帧" in rec.summary(), rec.summary())
+
+    # 节流：fps=1 时连按两帧只该存一张
+    rec2 = record_mod.Recorder(fps=1.0, root=tmp)
+    rec2.start()
+    first = rec2.capture(app.screen)
+    second = rec2.capture(app.screen)
+    rec2.stop()
+    _check(u"不到 1/fps 秒不重复截帧", first is True and second is False,
+           u"first=%s second=%s" % (first, second))
+
+    # 帧序按数字排，不按字典序：f10 必须排在 f2 后面
+    order_dir = os.path.join(tmp, "order")
+    os.makedirs(order_dir)
+    for name in ("f2.png", "f10.png", "f1.png"):
+        pygame.image.save(app.screen, os.path.join(order_dir, name))
+    sys.path.insert(0, os.path.join(config.BASE_DIR, "tools"))
+    try:
+        import encode_rec
+        got = [os.path.basename(p) for p in encode_rec.collect(order_dir)]
+    finally:
+        sys.path.remove(os.path.join(config.BASE_DIR, "tools"))
+    _check(u"帧序按数字排序", got == ["f1.png", "f2.png", "f10.png"],
+           u"%s" % (got,))
+
+
+def test_m10_run(app):
+    _section(u"M10.1 连续挑战累计")
+
+    # ---- 时间格式 ----
+    _check(u"秒数格式：不到一分钟只报秒", scenes.clock(47.84) == u"47.8 秒",
+           scenes.clock(47.84))
+    _check(u"秒数格式：过一分钟带冒号", scenes.clock(83.44) == u"1:23.4",
+           scenes.clock(83.44))
+    _check(u"秒数格式：整分钟不丢小数", scenes.clock(600.0) == u"10:00.0",
+           scenes.clock(600.0))
+
+    # ---- 空状态 ----
+    _check(u"没有连跑记录时不显示", scenes.run_summary(None) == u""
+           and scenes.run_summary({}) == u"")
+    st = scenes.start_run(app, "l1")
+    _check(u"新建的连跑记录全零",
+           st["levels"] == 0 and st["time"] == 0.0 and st["deaths"] == 0,
+           u"%s" % (st,))
+    st["levels"] = 1
+    _check(u"只连一关不显示总成绩", scenes.run_summary(st) == u"",
+           scenes.run_summary(st))
+
+    # ---- 从菜单/选关进关 = 新的一趟 ----
+    app.run_state = {"levels": 5, "time": 99.0, "deaths": 9,
+                     "coins": 9, "total": 9, "last": "l3"}
+    ok = scenes.enter_level(app, "l1", new_run=True)
+    _check(u"选关进关会重置连跑记录",
+           ok and app.run_state["levels"] == 0
+           and app.run_state["time"] == 0.0,
+           u"%s" % (app.run_state,))
+    app.scenes._pending = None
+
+    # ---- 连跑两关：死亡实时累加，通关累加时间 ----
+    s1 = scenes.GameScene(app)
+    s1.on_enter()
+    s1.load_level(levels_catalog.path_of("l1"))
+    for _ in range(5):
+        s1.update(DT)
+    s1.level_time = 12.5
+    s1.die(u"测试用死亡")
+    _check(u"死亡立刻计进连跑总死亡",
+           app.run_state["deaths"] == 1,
+           u"deaths=%d" % app.run_state["deaths"])
+    s1.death_timer = 0.0
+    s1.deaths = 0            # 模拟重开本关：本关死亡清零
+    _check(u"重开本关不清连跑总死亡", app.run_state["deaths"] == 1,
+           u"deaths=%d" % app.run_state["deaths"])
+    s1.world.taken_coins = 4
+    s1.level_time = 12.5
+    _m9_touch_goal(s1)
+    rs = app.run_state
+    _check(u"通关累加关数", rs["levels"] == 1, u"levels=%d" % rs["levels"])
+    _check(u"通关累加用时", abs(rs["time"] - 12.5) < 0.01,
+           u"time=%.2f" % rs["time"])
+    _check(u"通关累加金币", rs["coins"] == 4, u"coins=%d" % rs["coins"])
+    _check(u"只连一关仍不显示总成绩", scenes.run_summary(rs) == u"")
+
+    # Enter 连到下一关：这一趟必须接着算，不能被当成"新开一趟"
+    s1.handle_event(_key(pygame.K_RETURN))
+    _check(u"Enter 连下一关不重置连跑记录",
+           app.scenes._pending == "game" and app.run_state["levels"] == 1
+           and app.run_state["time"] > 0.0,
+           u"pending=%s state=%s" % (app.scenes._pending, app.run_state))
+    app.scenes._pending = None
+
+    s2 = scenes.GameScene(app)
+    s2.on_enter()
+    s2.load_level(levels_catalog.path_of("l2"))
+    s2.level_time = 30.0
+    s2.die(u"测试用死亡")
+    s2.death_timer = 0.0
+    s2.world.taken_coins = 6
+    s2.level_time = 30.0
+    _m9_touch_goal(s2)
+    rs = app.run_state
+    _check(u"连到第二关：关数 2", rs["levels"] == 2, u"levels=%d" % rs["levels"])
+    _check(u"连到第二关：总用时 42.5", abs(rs["time"] - 42.5) < 0.01,
+           u"time=%.2f" % rs["time"])
+    _check(u"连到第二关：总死亡 2", rs["deaths"] == 2,
+           u"deaths=%d" % rs["deaths"])
+    text = scenes.run_summary(rs)
+    _check(u"总成绩行带关数/用时/死亡",
+           u"连续挑战 2 关" in text and u"42.5" in text and u"2 次" in text,
+           text)
+
+    # 面板能画出来（有连跑行时高度会变，这里防的是"字压到边框上"那种错）
+    s2.draw(app.screen)
+    pygame.display.flip()
+    _check(u"带连跑成绩的结算面板可渲染", True, u"已绘制一帧")
+
+    # ---- 清理：别把测试用的连跑记录留给后面的用例 ----
+    app.run_state = None
+
+
 def test_m10_music(app):
     _section(u"M10 背景音乐")
 
@@ -3563,6 +3714,8 @@ def _run_all(app):
     test_m10_audio()
     test_m10_settings()
     test_m10_settings_scene(app)
+    test_m10_record(app)
+    test_m10_run(app)
     test_m10_music(app)
     test_m10_left_wall(app)
     test_m10_fx(app)

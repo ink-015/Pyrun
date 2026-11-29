@@ -238,14 +238,49 @@ def draw_lock(surface, cx, cy, color):
     compat.rounded_rect(surface, color, body, radius=3, width=2)
 
 
-def enter_level(app, key):
+def start_run(app, key=None):
+    """开一次新的"连续挑战"。
+
+    连续挑战的成绩（总用时 / 总死亡 / 连了几关）必须活过换关，所以挂在
+    app 上而不是 GameScene 上——换关时 GameScene 会整个重建。
+    """
+    app.run_state = {"levels": 0, "time": 0.0, "deaths": 0,
+                     "coins": 0, "total": 0, "last": key}
+    return app.run_state
+
+
+def run_summary(state):
+    """把 run_state 变成一行可读的字。没有连续记录时返回空串。
+
+    只连了一关就不显示：那时"总用时"和本关用时是同一个数，多一行反而
+    像是哪里算重了。从第二关起才有意义。
+    """
+    if not state or state.get("levels", 0) < 2:
+        return u""
+    return u"连续挑战 %d 关    总用时 %s    总死亡 %d 次" % (
+        state["levels"], clock(state["time"]), state["deaths"])
+
+
+def clock(seconds):
+    """秒数 -> 1:23.4 / 47.8s。分钟以上才带冒号，短成绩保持秒。"""
+    if seconds >= 60.0:
+        return u"%d:%04.1f" % (int(seconds // 60), seconds % 60.0)
+    return u"%.1f 秒" % seconds
+
+
+def enter_level(app, key, new_run=False):
     """从任意界面进入某一关。**只有这一个入口**，不要在别处直接改
     app.level_path 再 goto("game")——散着写的话，以后加"进关前重置什么"
     就得改七八个地方。
+
+    new_run 由"主动选关"的入口传 True：从主菜单或选关进哪一个关卡，都是
+    一次全新的连续挑战，之前连了几关不该算进来。
     """
     lv = levels_catalog.get(key)
     if lv is None:
         return False
+    if new_run or getattr(app, "run_state", None) is None:
+        start_run(app, lv["key"])
     app.level_path = levels_catalog.path_of(lv)
     app.scenes.goto("game")
     return True
@@ -371,7 +406,9 @@ class MenuScene(Scene):
         if action == "quit":
             self.app.quit()
         elif action == "play":
-            enter_level(self.app, self.app.save.first_uncleared()["key"])
+            # 从主菜单开始 = 一次新的连续挑战
+            enter_level(self.app, self.app.save.first_uncleared()["key"],
+                        new_run=True)
         else:
             self.app.scenes.goto(action)
 
@@ -566,7 +603,9 @@ class LevelSelectScene(Scene):
             self.app.audio.play("land")
             return False
         self.app.audio.play("ui")
-        return enter_level(self.app, lv["key"])
+        # 主动选关也是一次新的连续挑战：从第 4 关起连跑，之前连过几关
+        # 不该算进这一趟。
+        return enter_level(self.app, lv["key"], new_run=True)
 
     def update(self, dt):
         if self.notice_timer > 0.0:
@@ -1471,7 +1510,26 @@ class GameScene(Scene):
                     u"、".join(u"第 %d 列" % (c["rect"].centerx // config.TILE + 1)
                               for c in missed), len(missed)))
             self._print_death_summary()
+            self._accumulate_run()
             self._record_result()
+
+    def _accumulate_run(self):
+        """把这一关的成绩并进"连续挑战"。
+
+        只累加**通关过**的关：时间只有跑完才有意义，半途退出的那一关
+        记进总用时会让连跑成绩虚高。死亡是另一回事，在 die() 里实时加。
+        """
+        rs = getattr(self.app, "run_state", None)
+        if rs is None:
+            return None
+        rs["levels"] += 1
+        rs["time"] += self.level_time
+        rs["coins"] += self.world.taken_coins
+        rs["total"] += self.world.total_coins
+        rs["last"] = self.level_key
+        if config.LOG_EVENTS and rs["levels"] >= 2:
+            print(u" 连跑     : %s" % run_summary(rs))
+        return rs
 
     def _record_result(self):
         """把这一局写进存档，并算好"下一关是哪一关"。
@@ -1524,6 +1582,12 @@ class GameScene(Scene):
         if self.death_timer > 0.0 or self.goal_reached:
             return
         self.deaths += 1
+        # 连续挑战的总死亡在这里累加，而不是通关时一次性加：中途死十次
+        # 然后退出的人，那十次也是这一趟的成本。本关死亡（self.deaths）
+        # 会随重开清零，总死亡不会。
+        rs = getattr(self.app, "run_state", None)
+        if rs is not None:
+            rs["deaths"] += 1
         self.last_death_cause = cause
         col = 0 if self.world is None else int(
             self.player.rect.centerx // config.TILE) + 1
@@ -1884,7 +1948,10 @@ class GameScene(Scene):
         以前这里只有"Enter 重来"，等于每次通关都要手动退回菜单再选关，
         连续挑战的节奏全断了。
         """
-        box = pygame.Rect(0, 0, 480, 240)
+        # 有连续挑战成绩时面板要长一截：硬塞进 240 会把"去向"两行压到
+        # 边框上。宁可面板变高，也不要把字挤成两团。
+        run_line = run_summary(getattr(self.app, "run_state", None))
+        box = pygame.Rect(0, 0, 480, 266 if run_line else 240)
         box.center = (config.WIDTH // 2, config.HEIGHT // 2 - 10)
         veil = pygame.Surface((config.WIDTH, config.HEIGHT), pygame.SRCALPHA)
         veil.fill((250, 247, 238, 195))
@@ -1912,6 +1979,13 @@ class GameScene(Scene):
         img = f.render(line, True, config.COLOR_MUTED)
         surface.blit(img, (box.centerx - img.get_width() // 2, y))
         y += img.get_height() + 12
+
+        # 连续挑战那一行用篝火的颜色：它是"这一趟"的成绩，和上面"这一关"
+        # 是两个层级，同色同字号会让人以为是一句话被切成了两行。
+        if run_line:
+            img = f_small.render(run_line, True, config.COLOR_CAMP)
+            surface.blit(img, (box.centerx - img.get_width() // 2, y))
+            y += img.get_height() + 10
 
         # 新纪录 / 最佳成绩：同一行，因为玩家只关心"这次比上次好还是差"
         rec = self.new_record or {}
