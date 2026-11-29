@@ -1121,7 +1121,9 @@ def main():
 
     # 直接关窗口也会走到这儿：没 release 的 mp4 是没有文件尾的，播放器
     # 打开就是"损坏"。所以录到一半退游戏，也得先把录屏收干净。
-    if app.recorder.recording or app.recorder.frames:
+    # 只管"还在录"的情况——已经按过 F9 收工的，那句"已保存"在 F9 那次
+    # 就报过了，退出时再报一遍只会让人以为存了两份。
+    if app.recorder.recording:
         app.recorder.stop()
         print(u" 录屏     : 已保存 %s" % app.recorder.describe())
 
