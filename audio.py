@@ -2,7 +2,7 @@
 """音效：运行时合成，不读文件。
 
 为什么不用 wav：`assets/audio/` 从 M0 起就是空目录，一直没往里放东西。
-一个 0.2 秒的 22050Hz 单声道 wav 大约 9KB，九个音效就近 100KB，而合成
+一个 0.2 秒的 22050Hz 单声道 wav 大约 9KB，十七个音效加两条循环音就近 200KB，而合成
 只要几十行。更要紧的是——一旦音效变成文件，就有了"文件丢了/路径错了/
 海龟环境里没打包进去"这一整类问题，而它们全都表现为"没声音"，很难分清
 是素材没找到还是音频设备没打开。
@@ -13,12 +13,15 @@
    `pygame.mixer.init()` 会失败。这里把失败吸收成 ``available = False``，
    之后每次 ``play()`` 直接返回 False，调用方不需要 try。
 2. **合成不能拖慢启动。** 每个音效在**第一次播放时**才生成并缓存。
-   九个音效全在启动时算要 40~80ms，正好卡在"按下开始游戏"的体感上。
+   十七个音效全在启动时算要 200ms 以上，正好卡在"按下开始游戏"的体感上。
+   唯一的例外是循环音：它们几十毫秒级的合成放在关卡加载里做（`prewarm`），
+   因为"走到刺轮旁边"那一刻不该有任何停顿。
 3. **同一个音效不能叠成噪音。** 连着吃五枚金币时五个音同时响会爆音，
    所以同名音效有 40ms 的节流；不同音效之间不节流（跳跃与金币要同时响）。
 
-音色是"纸面手绘"的：以正弦为主，少量方波做撞击，全部短促（最长 0.4s）。
-不做背景音乐——程序合成的循环旋律在这个画风里只会显得廉价。
+音色是"纸面手绘"的：以正弦为主，少量噪声与方波做撞击，一次性音效全部短促
+（最长 0.6s）。这里只做音效：背景音乐是和声走向的东西，合成不划算，用文件
+（见 music.py）；刺轮的持续嗡鸣和滑翔风一样，是循环音表（_LOOPS）里的事。
 """
 
 import array
@@ -297,6 +300,29 @@ WIND_LOOP_DUR = 1.6            # 秒。太短会听出"周期性"，太长白白
 WIND_LOOP_FADE = 0.12          # 接缝交叉淡化的长度
 
 
+def _seam_loop(raw, n, nf, peak_target):
+    """把 raw 收成一圈 n 个样本，多出来的 nf 个尾巴叠回开头。
+
+    循环音的全部难点就在这十几行。不叠的话，结尾的波形值和开头的对不上，
+    每转一圈就"咔"一声——比不播还糟，而且这种周期性爆音最容易被当成
+    "游戏卡了"。叠加区做线性交叉：开头权重从 1 降到 0，尾巴从 0 升到 1，
+    两边的相位差在这 120ms 里被抹平。
+
+    归一化也在这里：一阶低通会把幅度压得很小（RMS 只有 0.14 上下），
+    不归一化就得让调用方猜音量。固定峰值之后，响度就只剩 self.volume
+    与每帧的 gain 两个旋钮。
+    """
+    peak = max(abs(v) for v in raw) or 1.0
+    k = (peak_target / 32767.0) / peak
+    out = array.array("h", [0]) * n
+    for i in range(nf):
+        f = i / float(nf)
+        out[i] = int((raw[n + i] * (1.0 - f) + raw[i] * f) * k * 32767.0)
+    for i in range(nf, n):
+        out[i] = int(raw[i] * k * 32767.0)
+    return out
+
+
 @_loop("wind")
 def _l_wind():
     """滑翔风：低通噪声 + 慢速起伏，首尾交叉淡化成无缝的一圈。
@@ -322,17 +348,60 @@ def _l_wind():
         # 2 个整周期的起伏：相位在 t=DUR 与 t=0 相同，接缝处不会突然变响
         lfo = 0.72 + 0.28 * math.sin(2.0 * math.pi * 2.0 * t / WIND_LOOP_DUR)
         raw.append(lp * lfo)
-    # 归一化：一阶低通会把幅度压得很小（RMS 约 0.14），不归一化就得靠
-    # 调用方猜音量。固定峰值之后，音量就只剩 self.volume 一个旋钮。
-    peak = max(abs(v) for v in raw) or 1.0
-    k = (WIND_LOOP_PEAK / 32767.0) / peak
-    out = array.array("h", [0]) * n
-    for i in range(nf):
-        f = i / float(nf)
-        out[i] = int((raw[n + i] * (1.0 - f) + raw[i] * f) * k * 32767.0)
-    for i in range(nf, n):
-        out[i] = int(raw[i] * k * 32767.0)
-    return out
+    return _seam_loop(raw, n, nf, WIND_LOOP_PEAK)
+
+
+# 旋转刺轮（M10.5）。它不是"某一下"的声音，是"这里有个东西一直在转"，
+# 所以只能做成循环音，并且**随距离渐强**——不动的音源如果在 480px 处
+# 硬开，就是"走到某一步声音突然从无到有"。
+#
+# 一圈里放 3 次掠臂，脉冲落点与画面同相：转速 1.6 rad/s、四臂，每 0.982 秒
+# 掠过一条臂。不按整次数取长度的话，每圈都会有一点相位漂移，听久了像
+# 卡带在跑偏。
+SAW_PASS_SEC = 2.0 * math.pi / (config.ROTOR_ARMS
+                                * abs(config.ROTOR_SPIN) * config.ROTOR_SPEED)
+SAW_PASSES = 3
+SAW_LOOP_DUR = SAW_PASS_SEC * SAW_PASSES
+SAW_LOOP_FADE = 0.10
+# 比风响一点：风是"我在飞"，刺轮是"小心别跳"。但仍然压在一半以下，
+# 它要垫在金币声、落地声、BGM 底下。
+SAW_LOOP_PEAK = 5600
+
+
+@_loop("saw")
+def _l_saw():
+    """旋转刺轮：被切成一片片的空气，加一条很轻的金属边。
+
+    三层：
+    ① 带通噪声（快低通减去慢低通）——刀片切空气是"呼"不是"沙"；
+    ② 掠臂脉冲 sin²：每过一次臂幅度抬一下。用 sin² 而不是方波，是因为
+       包络在两端正好为 0，脉冲之间自然接得上，不会"哒哒"地响；
+    ③ 1900Hz 的金属分音，压到 0.10：只有它能把"铁在转"和"风在吹"
+       分开，再响一点就成了一只蚊子。
+    """
+    n = int(SAMPLE_RATE * SAW_LOOP_DUR)
+    nf = int(SAMPLE_RATE * SAW_LOOP_FADE)
+    total = n + nf
+    raw = []
+    rnd = 20250202
+    fast = 0.0
+    fast2 = 0.0
+    slow = 0.0
+    for i in range(total):
+        t = i / float(SAMPLE_RATE)
+        rnd = (rnd * 1103515245 + 12345) & 0x7FFFFFFF
+        white = (rnd / 1073741823.0) - 1.0
+        # 两级一阶低通串起来（-12dB/oct）：一级的话 4kHz 以上还剩三成
+        # 能量，听感是"水管漏气"而不是"刀片切风"。
+        fast += 0.42 * (white - fast)
+        fast2 += 0.42 * (fast - fast2)
+        slow += 0.05 * (white - slow)     # 约 180Hz，留作相减
+        air = fast2 - slow                # 相减即带通，低沉的"哄"被削掉
+        pos = (t / SAW_PASS_SEC) % 1.0
+        pulse = math.sin(math.pi * pos) ** 2
+        metal = math.sin(2.0 * math.pi * 1900.0 * t)
+        raw.append(air * (0.55 + 0.45 * pulse) + metal * 0.10 * (0.4 + 0.6 * pulse))
+    return _seam_loop(raw, n, nf, SAW_LOOP_PEAK)
 
 
 # ---------------------------------------------------------------- 运行时
@@ -422,25 +491,56 @@ class Audio(object):
             return None
 
     # ------------------------------------------------------------ 循环音
-    # 循环音（目前只有滑翔风）走单独的一条路：它要一个专属声道 + loops=-1。
+    # 循环音（滑翔风、旋转刺轮）走单独的一条路：它要一个专属声道 + loops=-1。
     LOOP_FADE_MS = 220
 
-    def loop(self, name, on):
+    def prewarm(self, names):
+        """提前把几个音效合成好，返回真正准备好的个数。
+
+        合成是纯 Python 的逐样本循环：刺轮那条 2.95 秒要 79ms，风 30ms。
+        这件事**必须发生在玩家听见它之前**——放在"第一次走到刺轮旁边"
+        的那一刻做，玩家听到的第一个声音就是画面卡一下，而卡顿刚好会
+        被理解成"这个音效有问题"。
+
+        关卡加载时调用（那时本来就有淡入），代价几十毫秒，看不见。
+        """
+        if not self.available:
+            return 0
+        done = 0
+        for name in names:
+            if name in self._sounds:
+                done += 1
+                continue
+            if self._build(name) is not None:
+                done += 1
+        return done
+
+    def loop(self, name, on, gain=1.0):
         """开关一个循环音。``on`` 是"这一刻该不该响"，可以每帧调用。
 
         为什么接口是一个每帧喂进去的布尔值，而不是 start/stop 成对：
         成对调用总有人漏掉一半——暂停、切场景、死亡定格、结算面板，
         漏一个就是"风一直响"。让"该不该响"变成幂等的事实，就漏不掉。
 
+        ``gain`` 是这一帧的相对响度（0~1），乘在 self.volume 上。它是给
+        不动的音源用的：刺轮挂在关卡里不动，只在半径边缘硬开就会"走到
+        某一步声音突然出现"。有了它，玩家听到的是慢慢变响——距离本身
+        成了提示，而不用额外加一个"近了"的字幕。
+
         返回"现在是否在响"（自检与调试用）。
         """
+        gain = _clamp01(gain)
         ch = self._loops.get(name)
-        if not on or not self.available or self.muted or self.volume <= 0.0:
+        if (not on or gain <= 0.0 or not self.available
+                or self.muted or self.volume <= 0.0):
             if ch is not None:
                 ch.fadeout(self.LOOP_FADE_MS)
                 del self._loops[name]
             return False
         if ch is not None and ch.get_busy():
+            # 距离变了只改音量，不重开声道：重开就是每帧一次淡入，
+            # 结果是"嗡————"变成一抽一抽的。
+            ch.set_volume(gain)
             return True
         if name not in _LOOPS:
             return False
@@ -453,6 +553,7 @@ class Audio(object):
         ch = snd.play(loops=-1, fade_ms=self.LOOP_FADE_MS)
         if ch is None:                    # 声道全被占满了
             return False
+        ch.set_volume(gain)
         self._loops[name] = ch
         return True
 

@@ -57,6 +57,8 @@ class _Recorder(object):
     def __init__(self):
         self.played = []
         self.loops = []          # 循环音的开关**变化**，不是每帧的调用
+        self.gains = []          # 与之对应的响度（刺轮的远近）
+        self.warm = []           # 关卡加载时要求提前合成的音效名
         self._loop_state = {}
         self.status = u"(记录器)"
         self.available = False
@@ -65,12 +67,13 @@ class _Recorder(object):
         self.played.append(name)
         return True
 
-    def loop(self, name, on):
+    def loop(self, name, on, gain=1.0):
         """照真音频层的语义记：只在状态翻转时留一条，免得每帧刷一行。"""
         was = self._loop_state.get(name, False)
         self._loop_state[name] = bool(on)
         if was != bool(on):
             self.loops.append((name, bool(on)))
+            self.gains.append((name, gain))
         return bool(on)
 
     def stop_loops(self):
@@ -78,6 +81,11 @@ class _Recorder(object):
             if self._loop_state[name]:
                 self.loops.append((name, False))
                 self._loop_state[name] = False
+
+    def prewarm(self, names):
+        """记录器没有声卡；只记下"谁被要求提前合成"。"""
+        self.warm = list(names)
+        return len(names)
 
     def set_volume(self, ratio):
         pass
@@ -3715,14 +3723,18 @@ def test_m10_fx(app):
 # ---------------------------------------------------------------- M10.2 音效细节
 
 class _FakeChannel(object):
-    """顶替 pygame 的 Channel：只实现 loop()/stop_loops() 用到的那三个方法。"""
+    """顶替 pygame 的 Channel：只实现 loop()/stop_loops() 用到的那几个方法。"""
 
     def __init__(self):
         self.busy = True
         self.fades = 0
+        self.volume = 1.0
 
     def get_busy(self):
         return self.busy
+
+    def set_volume(self, v):
+        self.volume = v
 
     def fadeout(self, ms):
         self.busy = False
@@ -3775,10 +3787,11 @@ def test_m10_2_sfx(app):
     _section(u"M10.2 落石预警 · 滑翔风循环")
 
     # ---- 样本层：循环音和一次性音效的验收标准不一样 ----
-    _check(u"循环音单独一张表", audio_mod.loop_names() == ["wind"],
+    _check(u"循环音单独一张表", audio_mod.loop_names() == ["saw", "wind"],
            u"%s" % (audio_mod.loop_names(),))
     _check(u"循环音不混进一次性音效表",
-           "wind" not in audio_mod.synth_names(), u"wind 不在 sfx 表")
+           "wind" not in audio_mod.synth_names()
+           and "saw" not in audio_mod.synth_names(), u"两个都不在 sfx 表")
     _check(u"落石预警进了音效表", "rock_warn" in audio_mod.synth_names(),
            u"%s" % (u"、".join(audio_mod.synth_names()),))
 
@@ -4138,6 +4151,160 @@ def test_m10_4_trap_sfx(app):
            "wall_rise" not in w.take_sfx(), u"丢掉了")
 
 
+def test_m10_5_saw(app):
+    _section(u"M10.5 旋转刺轮：随距离渐强的循环音")
+
+    # ---- 样本层 ----
+    saw = audio_mod.loop_peek("saw")
+    n = len(saw)
+    dur = n / float(audio_mod.SAMPLE_RATE)
+    _check(u"刺轮循环 2.5~3.3 秒", 2.5 <= dur <= 3.3, u"%.2fs" % dur)
+    # 一圈必须正好是整数次掠臂：差一点点就会每圈漂一点相位，听久了像
+    # 卡带在跑偏，而单看时长和峰值都发现不了。
+    passes = dur / audio_mod.SAW_PASS_SEC
+    _check(u"长度正好是整数次掠臂",
+           abs(passes - round(passes)) < 0.02, u"%.3f 次" % passes)
+    peak = max(abs(v) for v in saw)
+    _check(u"刺轮压在半量程以下（不盖金币声）", 2000 < peak < 10000,
+           u"peak=%d" % peak)
+    steps = [abs(saw[i + 1] - saw[i]) for i in range(0, n - 1, 7)]
+    avg = sum(steps) / float(len(steps))
+    seam = abs(saw[0] - saw[-1])
+    _check(u"刺轮循环接缝不爆音", seam <= avg * 3.0,
+           u"接缝 %d / 平均步进 %.0f" % (seam, avg))
+
+    # 掠臂脉冲：每过一次臂，响度该抬一次。直接量"臂正下方"和"两臂之间"
+    # 两处的 RMS——不看波形形状，只问"有没有这个节拍"。
+    win = int(0.06 * audio_mod.SAMPLE_RATE)
+
+    def _rms_at(c):
+        seg = [saw[(c + i) % n] for i in range(-win, win)]
+        return math.sqrt(sum(float(v) * v for v in seg) / len(seg))
+
+    lifts = []
+    troughs = []
+    for k in range(int(round(passes))):
+        lifts.append(_rms_at(int((k + 0.5) * audio_mod.SAW_PASS_SEC
+                                 * audio_mod.SAMPLE_RATE)))
+        troughs.append(_rms_at(int(k * audio_mod.SAW_PASS_SEC
+                                   * audio_mod.SAMPLE_RATE)))
+    ratio = (sum(lifts) / len(lifts)) / max(1.0, sum(troughs) / len(troughs))
+    _check(u"每掠过一条臂响度抬一档", ratio > 1.4, u"%.2f 倍" % ratio)
+    _check(u"每一圈的节奏一样（脉冲跟转速走）",
+           max(lifts) / max(min(lifts), 1.0) < 1.25,
+           u"%s" % ([round(v) for v in lifts],))
+
+    # ---- 播放层：gain 乘在音量上，不重开声道 ----
+    a = audio_mod.Audio(enabled=False)
+    a.available = True
+    snd = _FakeSound()
+    a._sounds["saw"] = snd
+    _check(u"满响度开循环", a.loop("saw", True, 1.0) is True)
+    _check(u"声道音量给到 1.0",
+           abs(snd.channel.volume - 1.0) < 1e-6, u"vol=%.2f" % snd.channel.volume)
+    a.loop("saw", True, 0.5)
+    # 每帧重开声道 = 每帧一次淡入，听起来是一抽一抽的"嗡—嗡—"
+    _check(u"走远了只改音量，不重开声道",
+           snd.plays == 1 and abs(snd.channel.volume - 0.5) < 1e-6,
+           u"play %d 次 / vol=%.2f" % (snd.plays, snd.channel.volume))
+    a.loop("saw", True, 3.0)
+    _check(u"响度上限夹到 1",
+           abs(snd.channel.volume - 1.0) < 1e-6, u"vol=%.2f" % snd.channel.volume)
+    _check(u"响度 0 等于关",
+           a.loop("saw", True, 0.0) is False and a.looping == [],
+           u"%s" % (a.looping,))
+    a.loop("saw", True, 0.8)
+    _check(u"负响度也当关",
+           a.loop("saw", True, -1.0) is False and a.looping == [],
+           u"%s" % (a.looping,))
+
+    # ---- 预合成：不能让第一个声音是卡顿 ----
+    b = audio_mod.Audio(enabled=False)
+    _check(u"没有声卡时不假装合成过了", b.prewarm(["saw"]) == 0, u"0")
+    b.available = True
+    b._sounds["saw"] = _FakeSound()
+    _check(u"已合成过的直接算数、不重算", b.prewarm(["saw"]) == 1, u"1")
+
+    # ---- 世界层：距离换响度 ----
+    w = world.World.load(L5)          # 刺轮只挂在第五关
+    _check(u"l5 有刺轮", len(w.rotors) == 1, u"%d 个" % len(w.rotors))
+    if not w.rotors:
+        return
+    r0 = w.rotors[0]
+    _check(u"站在刺轮脚下最响",
+           abs(w.rotor_hum(_Spot(r0.cx)) - 1.0) < 0.01,
+           u"%.2f" % w.rotor_hum(_Spot(r0.cx)))
+    half = w.rotor_hum(_Spot(r0.cx + config.TRAP_SFX_RANGE * 0.5))
+    # 平方衰减：走一半只剩四分之一。线性的话"远处还是很大声"，
+    # 渐强就成了摆设。
+    _check(u"走一半只剩四分之一响", abs(half - 0.25) < 0.02, u"%.2f" % half)
+    _check(u"出了半屏完全听不见",
+           w.rotor_hum(_Spot(r0.cx + config.TRAP_SFX_RANGE + 40)) == 0.0,
+           u"0")
+    near = [w.rotor_hum(_Spot(r0.cx + config.TRAP_SFX_RANGE * f))
+            for f in (0.2, 0.5, 0.8)]
+    _check(u"越走越响", near[0] > near[1] > near[2],
+           u"%s" % ([round(v, 2) for v in near],))
+    _check(u"没有玩家时不算响", w.rotor_hum(None) == 0.0, u"0")
+
+    w4 = world.World.load(L4)
+    _check(u"没有刺轮的关卡一律 0", w4.rotor_hum(_Spot(400.0)) == 0.0,
+           u"l4 刺轮 %d 个" % len(w4.rotors))
+
+    # ---- 场景层：距离变成响度，四种停住都要停 ----
+    scene = scenes.GameScene(app)
+    scene.on_enter()
+    scene = scenes.GameScene(app)
+    scene.on_enter()
+    rec = _Recorder()
+    real_audio = app.audio
+    app.audio = rec
+    try:
+        scene.load_level(L5)
+        if scene.world is None or not scene.world.rotors:
+            _check(u"l5 可加载且有刺轮", False, scene.load_error)
+            return
+        # 合成一次要 79ms，必须在"第一次听得见"之前做完，否则玩家听到的
+        # 第一个声音是卡顿。
+        _check(u"加载关卡时把刺轮音先合成好", "saw" in rec.warm,
+               u"%s" % (rec.warm,))
+        if not scene.world.rotors:
+            return
+        rotor = scene.world.rotors[0]
+        floor = scene.world.ground_y_below(rotor.cx, rotor.cy)
+        floor = rotor.cy + 200.0 if floor is None else floor
+        scene.player.teleport(rotor.cx, floor - player.Player.HEIGHT)
+        scene.player.rect.centerx = int(rotor.cx)
+        scene.player.rect.bottom = int(floor)
+
+        gain = scene._saw_gain()
+        _check(u"站到刺轮下面响度接近满", gain > 0.8, u"gain=%.2f" % gain)
+        scene.update(DT)
+        _check(u"场景把刺轮音交给了音频层",
+               ("saw", True) in rec.loops, u"%s" % (rec.loops,))
+
+        scene.paused = True
+        scene.update(DT)
+        _check(u"暂停时刺轮停转", scene._saw_gain() == 0.0, u"gain=0")
+        _check(u"并且真的把循环关掉了",
+               rec.loops[-1:] == [("saw", False)], u"%s" % (rec.loops[-2:],))
+        scene.paused = False
+
+        scene.dialog = _QuietDialog()
+        _check(u"对话时刺轮停转", scene._saw_gain() == 0.0, u"gain=0")
+        scene.dialog = None
+        scene.death_timer = 1.0
+        _check(u"死亡定格时刺轮停转", scene._saw_gain() == 0.0, u"gain=0")
+        scene.death_timer = 0.0
+        scene.goal_reached = True
+        _check(u"到终点后刺轮停转", scene._saw_gain() == 0.0, u"gain=0")
+        scene.goal_reached = False
+        _check(u"恢复后又能听见", scene._saw_gain() > 0.8,
+               u"gain=%.2f" % scene._saw_gain())
+    finally:
+        app.audio = real_audio
+
+
 # ---------------------------------------------------------------- 入口
 
 def run(app):
@@ -4225,6 +4392,7 @@ def _run_all(app):
     test_m10_fx(app)
     test_m10_2_sfx(app)
     test_m10_4_trap_sfx(app)
+    test_m10_5_saw(app)
     test_level_parse()
     test_level_errors()
     test_level_audit()

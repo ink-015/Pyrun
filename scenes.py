@@ -1034,6 +1034,15 @@ class GameScene(Scene):
         # 同一首正在播时 play() 什么都不做：换关不该把音乐从头打断，
         # 连续挑战时每关重起一遍前奏是很明显的断点。
         self.app.music.play("game")
+        # 循环音要在"第一次听得见"之前合成好。刺轮那条 2.95 秒要 79ms，
+        # 等走近了才算就是玩家听到的第一个声音是卡顿；加载这一段本来就有
+        # 淡入，多几十毫秒看不出来。
+        warm = []
+        if self.world.rotors:
+            warm.append("saw")
+        if self.world.gliders:
+            warm.append("wind")
+        self.app.audio.prewarm(warm)
         self.player = player.Player(*self.world.spawn)
         self.camera = world.Camera((config.WIDTH, config.HEIGHT),
                                    self.world.bounds)
@@ -1299,6 +1308,20 @@ class GameScene(Scene):
     # 每次都要重新淡入，听起来是"呼—呼—呼"。0.2 秒刚好盖住这段抖动。
     WIND_HOLD = 0.2
 
+    # 低于这个响度就当没有：0.02 是满量程的 2%，耳朵听不出来，
+    # 却会白占一个声道（刺轮在半径边缘正好是 0.0004）。
+    SAW_FLOOR = 0.02
+
+    def _frozen(self):
+        """"整局停住"的四种状态：对话、暂停、死亡定格、结算。
+
+        它们对声音是同一个意思——现在不该有任何环境音。写成一个函数是
+        因为滑翔风和刺轮都要问同一句话，而这两处一旦分了叉，就会出现
+        "暂停时风停、刺轮还在转"这种最难查的不一致。
+        """
+        return (self.paused or self.dialog is not None
+                or self.death_timer > 0.0 or self.goal_reached)
+
     def _wind_on(self, dt):
         """这一刻该不该有滑翔风声。
 
@@ -1307,9 +1330,7 @@ class GameScene(Scene):
         死亡定格也算"不该响"——人都摔下去了，伞早收了，风还在吹很奇怪。
         """
         p = self.player
-        # 这几种是"整局停住"：一秒都不能拖，否则暂停菜单里还在呼呼响
-        frozen = (self.paused or self.dialog is not None
-                  or self.death_timer > 0.0 or self.goal_reached)
+        frozen = self._frozen()
         want = bool(p is not None and p.gliding and not frozen)
         if want:
             self._wind_hold = self.WIND_HOLD
@@ -1318,6 +1339,17 @@ class GameScene(Scene):
         else:
             self._wind_hold = max(0.0, self._wind_hold - dt)
         return want or self._wind_hold > 0.0
+
+    def _saw_gain(self):
+        """这一刻刺轮该多响（0~1）。
+
+        它没有"事件"可报——从关卡开始转到结束，没有哪一下是新的。所以
+        这里问的是状态：玩家离最近的那个刺轮多远。距离本身成了提示，
+        不需要再补一行"当心"的字。
+        """
+        if self._frozen() or self.world is None or self.player is None:
+            return 0.0
+        return self.world.rotor_hum(self.player)
 
     def update(self, dt):
         if self.world is None or self.player is None:
@@ -1328,6 +1360,11 @@ class GameScene(Scene):
         # 暂停、死亡定格、结算），把开/关写成成对的调用最典型的漏就是漏
         # 在这些分支里——风一直响，玩家以为游戏坏了。
         self.app.audio.loop("wind", self._wind_on(dt))
+
+        # 旋转刺轮：同一条路，只是它还要一个响度——不动的机关只能靠
+        # 渐强来告诉你"近了"，硬开关就是走到某一步突然有声。
+        saw = self._saw_gain()
+        self.app.audio.loop("saw", saw >= self.SAW_FLOOR, saw)
 
         # 对话中整局暂停：只推进对话框自己的动画。物理、敌人、落石、计时器
         # 全部冻结——"读字的时候被石头砸死"是最没道理的一种死法。

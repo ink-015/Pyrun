@@ -1235,6 +1235,29 @@ class World(object):
             return True
         return abs(player.rect.centerx - x) <= config.TRAP_SFX_RANGE
 
+    def rotor_hum(self, player=None):
+        """离玩家最近的刺轮现在该多响：0 = 听不见，1 = 就在旁边。
+
+        为什么刺轮不用 report_sfx 那套"报事实"：它没有事件。石头会"落"、
+        落刺会"扎"，刺轮从关卡开始转到结束，没有任何一下是新的。它的声
+        音是**状态**，所以走查询——和滑翔风问 player.gliding 是同一类。
+
+        返回值平方一下再给音频层：线性距离在听感上"远处还是很大声"，
+        平方之后出了半屏就基本没了，走过去的这一段才听得见它在变响。
+
+        只听横坐标，和 sfx_audible 一致：这一作的机关都摆在同一条走廊上，
+        纵坐标差不出一屏。
+        """
+        if player is None or not self.rotors:
+            return 0.0
+        near = 0.0
+        for r in self.rotors:
+            d = abs(player.rect.centerx - r.cx)
+            if d >= config.TRAP_SFX_RANGE:
+                continue
+            near = max(near, 1.0 - d / config.TRAP_SFX_RANGE)
+        return near * near
+
     def report_sfx(self, name, x, player):
         """机关报一条待播的声音；远近由这里统一裁决。
 
