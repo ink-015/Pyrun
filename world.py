@@ -857,6 +857,9 @@ class World(object):
                         + list(self.risers))
         self.rocks = []            # 场上的落石，碎完自动回收
         self.rock_count = 0        # 累计投下多少块，调试与自检用
+        # 世界产生的"该响了"的事实，由场景取走（take_sfx）。世界这一层
+        # 不知道有没有声卡，也不该知道——它只报告"发生了什么"。
+        self.pending_sfx = []
         self._prompt_font = None   # 惰性取字体，避免每帧查缓存表
 
         self.time = 0.0
@@ -1151,6 +1154,9 @@ class World(object):
         return None
 
     def _spawn_rock(self, req):
+        # 预警音在这里发一次：石头一出现就响，玩家还有 0.9 秒挪开。
+        # 等到真的落下再响，等于告诉玩家"你已经死了"。
+        self.pending_sfx.append("rock_warn")
         if req[0] == "twin":
             # 二连石：两块同一帧"预订"，但预警长短不同。远的那块影子收得
             # 更快，于是玩家会先看见它要落——这正是这一招的提示。
@@ -1187,6 +1193,21 @@ class World(object):
         for t in self.twins:
             t.reset()
         self.rocks = []
+        # 重生那一刻头顶的石头已经清了，攒着没播的预警音也得一起清：
+        # 不然玩家回到篝火，耳边还响一声"石头来了"。
+        self.pending_sfx = []
+
+    def take_sfx(self):
+        """取走上一帧攒下的待播音效名，并清空。
+
+        返回值是元组而不是列表：调用方只该遍历一次，拿它去 append 会改到
+        内部状态（清空之后又长出来，声音就会一直滞后一帧）。
+        """
+        if not self.pending_sfx:
+            return ()
+        out = tuple(self.pending_sfx)
+        self.pending_sfx = []
+        return out
 
     def collect(self, player_rect):
         """拾取与玩家碰撞盒相交的金币，返回本次吃到的个数。"""

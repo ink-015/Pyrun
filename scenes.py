@@ -165,6 +165,9 @@ class SceneManager(object):
             return
         name = self._pending
         self._pending = None
+        # 换场景是循环音的天然断点：新场景不一定会调用 loop()，那句"关掉"
+        # 就永远没人说。放在这里，等于所有场景切换都自动带上。
+        self.app.audio.stop_loops()
         if self._current is not None:
             self._current.on_exit()
         self._current = self._registry[name](self.app)
@@ -986,6 +989,9 @@ class GameScene(Scene):
         self.death_log = []
         self.toast_text = ""
         self.toast_timer = 0.0
+        # 滑翔风的余音计时。见 _wind_on：顶点附近 vy 在 0 上下抖，gliding
+        # 可能逐帧开关，没有这点延时就是一阵一阵的"呼—呼—"。
+        self._wind_hold = 0.0
         self.dialog = None
         self.paused = False
         self.pause_index = 0
@@ -1288,9 +1294,40 @@ class GameScene(Scene):
         return (obj["cell"].centerx + ox, obj["cell"].top + oy + head)
 
     # ---------------------------------------------------------------- 更新
+    # 收伞之后风再吹一小会儿。不是为了好听，是因为滑翔的条件里有
+    # vy > 0：在抛物线顶点那几帧 vy 会在 0 上下抖，gliding 跟着逐帧开关，
+    # 每次都要重新淡入，听起来是"呼—呼—呼"。0.2 秒刚好盖住这段抖动。
+    WIND_HOLD = 0.2
+
+    def _wind_on(self, dt):
+        """这一刻该不该有滑翔风声。
+
+        只看状态，不看"上一帧有没有开"：这样暂停回来、对话结束后重开、
+        死亡重生之后清掉，都是同一个表达式顺手做完的。
+        死亡定格也算"不该响"——人都摔下去了，伞早收了，风还在吹很奇怪。
+        """
+        p = self.player
+        # 这几种是"整局停住"：一秒都不能拖，否则暂停菜单里还在呼呼响
+        frozen = (self.paused or self.dialog is not None
+                  or self.death_timer > 0.0 or self.goal_reached)
+        want = bool(p is not None and p.gliding and not frozen)
+        if want:
+            self._wind_hold = self.WIND_HOLD
+        elif frozen:
+            self._wind_hold = 0.0
+        else:
+            self._wind_hold = max(0.0, self._wind_hold - dt)
+        return want or self._wind_hold > 0.0
+
     def update(self, dt):
         if self.world is None or self.player is None:
             return
+
+        # 滑翔风：每帧把"这一刻该不该响"交给音频层，它自己是幂等的。
+        # 放在三个早退**之前**，因为早退本身就是"不该响"的理由（对话、
+        # 暂停、死亡定格、结算），把开/关写成成对的调用最典型的漏就是漏
+        # 在这些分支里——风一直响，玩家以为游戏坏了。
+        self.app.audio.loop("wind", self._wind_on(dt))
 
         # 对话中整局暂停：只推进对话框自己的动画。物理、敌人、落石、计时器
         # 全部冻结——"读字的时候被石头砸死"是最没道理的一种死法。
@@ -1314,6 +1351,9 @@ class GameScene(Scene):
         # 平台先动一步：玩家这一帧要撞的是平台的**新**位置，
         # 否则站在平台前沿时会被追尾，表现为每帧一次的小顿挫。
         self.world.update(dt, self.player)
+        # 世界攒下的"该响了"（目前只有落石预警）在这里落成真正的声音。
+        for sfx in self.world.take_sfx():
+            self.app.audio.play(sfx)
         # 粒子在暂停/对话里不推进（上面已经 return），但死亡定格时要继续：
         # 碎块正在飞的那 0.45 秒里定住，看着像画面卡了。
         self.fx.update(dt)

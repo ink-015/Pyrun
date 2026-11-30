@@ -56,12 +56,28 @@ class _Recorder(object):
 
     def __init__(self):
         self.played = []
+        self.loops = []          # 循环音的开关**变化**，不是每帧的调用
+        self._loop_state = {}
         self.status = u"(记录器)"
         self.available = False
 
     def play(self, name, force=False):
         self.played.append(name)
         return True
+
+    def loop(self, name, on):
+        """照真音频层的语义记：只在状态翻转时留一条，免得每帧刷一行。"""
+        was = self._loop_state.get(name, False)
+        self._loop_state[name] = bool(on)
+        if was != bool(on):
+            self.loops.append((name, bool(on)))
+        return bool(on)
+
+    def stop_loops(self):
+        for name in sorted(self._loop_state):
+            if self._loop_state[name]:
+                self.loops.append((name, False))
+                self._loop_state[name] = False
 
     def set_volume(self, ratio):
         pass
@@ -3696,6 +3712,201 @@ def test_m10_fx(app):
            u"offset=%s" % (cam.offset,))
 
 
+# ---------------------------------------------------------------- M10.2 音效细节
+
+class _FakeChannel(object):
+    """顶替 pygame 的 Channel：只实现 loop()/stop_loops() 用到的那三个方法。"""
+
+    def __init__(self):
+        self.busy = True
+        self.fades = 0
+
+    def get_busy(self):
+        return self.busy
+
+    def fadeout(self, ms):
+        self.busy = False
+        self.fades += 1
+
+
+class _FakeSound(object):
+    def __init__(self):
+        self.plays = 0
+        self.channel = _FakeChannel()
+        self.volume = 1.0
+
+    def set_volume(self, v):
+        self.volume = v
+
+    def play(self, loops=0, fade_ms=0):
+        self.plays += 1
+        self.channel.busy = True
+        return self.channel
+
+
+class _QuietDialog(object):
+    """对话桩：GameScene 的对话分支会调 update()，别的都不碰。"""
+
+    def update(self, dt):
+        pass
+
+
+class _BlankScene(scenes.Scene):
+    name = "blank"
+
+
+def test_m10_2_sfx(app):
+    _section(u"M10.2 落石预警 · 滑翔风循环")
+
+    # ---- 样本层：循环音和一次性音效的验收标准不一样 ----
+    _check(u"循环音单独一张表", audio_mod.loop_names() == ["wind"],
+           u"%s" % (audio_mod.loop_names(),))
+    _check(u"循环音不混进一次性音效表",
+           "wind" not in audio_mod.synth_names(), u"wind 不在 sfx 表")
+    _check(u"落石预警进了音效表", "rock_warn" in audio_mod.synth_names(),
+           u"%s" % (u"、".join(audio_mod.synth_names()),))
+
+    wind = audio_mod.loop_peek("wind")
+    dur = len(wind) / float(audio_mod.SAMPLE_RATE)
+    peak = max(abs(v) for v in wind)
+    _check(u"风循环 1.4~1.8 秒", 1.4 <= dur <= 1.8, u"%.2fs" % dur)
+    _check(u"风垫在所有音效下面（峰值 < 满量程 1/4）", 0 < peak < 8192,
+           u"peak=%d" % peak)
+    # 接缝：把最后一帧直接接到第一帧上，跳变不该明显大于相邻两帧的正常步进。
+    # 这是循环音唯一的硬指标——接缝处跳一下，就是每 1.6 秒"咔"一声。
+    steps = [abs(wind[i + 1] - wind[i]) for i in range(0, len(wind) - 1, 7)]
+    avg = sum(steps) / float(len(steps))
+    seam = abs(wind[0] - wind[-1])
+    _check(u"循环接缝不爆音", seam <= avg * 3.0,
+           u"接缝 %d / 平均步进 %.0f" % (seam, avg))
+    mid = wind[len(wind) // 3: len(wind) // 3 * 2]
+    rms = math.sqrt(sum(float(v) * v for v in mid) / len(mid))
+    _check(u"风不是一条静音", rms > 500, u"rms=%.0f" % rms)
+
+    rock = audio_mod.synth_peek("rock_warn")
+    _check(u"落石预警 0.3~0.6 秒",
+           0.30 <= len(rock) / float(audio_mod.SAMPLE_RATE) <= 0.60,
+           u"%.2fs" % (len(rock) / float(audio_mod.SAMPLE_RATE)))
+
+    # ---- 播放层：没有声卡时也是空操作 ----
+    off = audio_mod.Audio(enabled=False)
+    _check(u"禁用时开循环返回 False", off.loop("wind", True) is False)
+    _check(u"禁用时停循环不崩", off.stop_loops() is None)
+    _check(u"禁用时没有在响的循环", off.looping == [])
+    _check(u"一次性音效不能当循环放", off.loop("coin", True) is False)
+
+    # 真 Audio 的循环逻辑用假声道验：没有设备也要能验"幂等"和"静音即停"
+    a = audio_mod.Audio(enabled=False)
+    a.available = True
+    snd = _FakeSound()
+    a._sounds["wind"] = snd
+    _check(u"开循环返回 True", a.loop("wind", True) is True)
+    _check(u"在响的循环名单里有 wind", a.looping == ["wind"], u"%s" % a.looping)
+    a.loop("wind", True)
+    a.loop("wind", True)
+    _check(u"每帧都调也只起一个声道", snd.plays == 1, u"play 了 %d 次"
+           % snd.plays)
+    a.loop("wind", False)
+    _check(u"关循环后名单清空", a.looping == [] and snd.channel.fades == 1,
+           u"fade %d 次" % snd.channel.fades)
+    a.loop("wind", True)
+    a.toggle_mute()
+    _check(u"静音当场掐掉循环", a.looping == [], u"%s" % (a.looping,))
+    a.toggle_mute()
+    a.loop("wind", True)
+    a.set_volume(0.0)
+    _check(u"音量归零也掐掉循环", a.looping == [], u"%s" % (a.looping,))
+
+    # ---- 世界 -> 场景：落石预警音 ----
+    scene = scenes.GameScene(app)
+    scene.on_enter()
+    scene.load_level(L4)
+    w = scene.world
+    if w is None:
+        _check(u"l4 可加载", False, scene.load_error)
+        return
+
+    rec = _Recorder()
+    real_audio = app.audio
+    app.audio = rec
+    try:
+        _check(u"刚载入时没有攒着的声音", w.pending_sfx == [],
+               u"%s" % (w.pending_sfx,))
+        w._spawn_rock(("rock", float(scene.player.x), 40.0))
+        _check(u"落石一出现就攒下预警音",
+               list(w.pending_sfx) == ["rock_warn"], u"%s" % (w.pending_sfx,))
+        scene.update(DT)
+        _check(u"预警音真的播了一次", "rock_warn" in rec.played,
+               u"播了 %s" % (rec.played,))
+        _check(u"取走之后队列清空", w.pending_sfx == [],
+               u"%s" % (w.pending_sfx,))
+        _check(u"同一次不会被播两遍",
+               rec.played.count("rock_warn") == 1, u"%s" % (rec.played,))
+
+        # ---- 滑翔风：由"这一刻在不在滑翔"推出来 ----
+        p = scene.player
+        p.gliding = True
+        scene.update(DT)
+        _check(u"滑翔时风起", rec.loops[-1:] == [("wind", True)],
+               u"%s" % (rec.loops,))
+        scene.paused = True
+        scene.update(DT)
+        _check(u"暂停时风停", rec.loops[-1:] == [("wind", False)],
+               u"%s" % (rec.loops,))
+        scene.paused = False
+        p.gliding = True
+        scene.update(DT)
+        _check(u"继续滑翔风又起", rec.loops[-1:] == [("wind", True)],
+               u"%s" % (rec.loops,))
+        scene.dialog = _QuietDialog()
+        scene.update(DT)
+        _check(u"读对话时风停", rec.loops[-1:] == [("wind", False)],
+               u"%s" % (rec.loops,))
+        scene.dialog = None
+        p.gliding = True
+        scene.update(DT)
+        # 收伞不是立刻静音：顶点附近 vy 会在 0 上下抖，gliding 逐帧开关。
+        # 余音 0.2 秒既盖住抖动，又不至于落地了还在吹。
+        off_frames = 0
+        p.gliding = False
+        while off_frames < 40:
+            scene.update(DT)
+            off_frames += 1
+            if rec.loops[-1:] == [("wind", False)]:
+                break
+        _check(u"收伞后 0.1~0.4 秒内风停",
+               6 <= off_frames <= 24, u"%d 帧（%.2fs）"
+               % (off_frames, off_frames * DT))
+        _check(u"落地后风确实停了", rec.loops[-1:] == [("wind", False)],
+               u"%s" % (rec.loops,))
+
+        # 顶点抖动：一帧开一帧关，不该抖出第二次淡入
+        p.gliding = True
+        scene.update(DT)
+        before = len(rec.loops)
+        for flag in (False, True, False, True):
+            p.gliding = flag
+            scene.update(DT)
+        _check(u"顶点抖动不会让风忽起忽停", len(rec.loops) == before,
+               u"新增 %s" % (rec.loops[before:],))
+        for _ in range(20):
+            p.gliding = False
+            scene.update(DT)
+
+        # 换场景是循环音最容易漏掉的那条路：新场景不会替上一句"关掉"。
+        mgr = scenes.SceneManager(app)
+        mgr.register("blank", _BlankScene)
+        rec.loop("wind", True)
+        mgr.goto("blank")
+        mgr.apply_pending()
+        _check(u"切场景自动关掉循环音",
+               rec.loops[-1:] == [("wind", False)], u"%s" % (rec.loops,))
+        _check(u"切场景真的换了场景", mgr.current_name == "blank",
+               mgr.current_name)
+    finally:
+        app.audio = real_audio
+
+
 # ---------------------------------------------------------------- 入口
 
 def run(app):
@@ -3781,6 +3992,7 @@ def _run_all(app):
     test_m10_music(app)
     test_m10_left_wall(app)
     test_m10_fx(app)
+    test_m10_2_sfx(app)
     test_level_parse()
     test_level_errors()
     test_level_audit()

@@ -39,11 +39,22 @@ SAME_SFX_GAP = 0.040
 # 音效表：名字 -> 生成函数。函数在首次播放时才调用，返回值是 array('h')。
 # 每个函数保持"纯计算"，不碰 pygame，方便自检直接验样本长度与峰值。
 _SYNTH = {}
+# 循环音单独一张表。它们和一次性音效的验收标准不一样：不要求首尾收到 0
+# （恰恰相反，要首尾接得上），长度也远长于 0.6 秒。混在一张表里，那个
+# "每个音效 0.02~0.6 秒、首尾接近 0"的检查就得为它们开一堆例外。
+_LOOPS = {}
 
 
 def _synth(name):
     def deco(fn):
         _SYNTH[name] = fn
+        return fn
+    return deco
+
+
+def _loop(name):
+    def deco(fn):
+        _LOOPS[name] = fn
         return fn
     return deco
 
@@ -100,6 +111,25 @@ def _seq(notes, dur_each, amp=0.4, decay=9.0, wave="sine"):
     return out
 
 
+def _mix(*layers):
+    """几条等长（或不等长）波形直接相加，超出的部分按最长的那条算。
+
+    叠加会抬高峰值，所以这里最后统一压一次：只有确实超过 32767 才缩放，
+    没超就原样返回——否则两条安静的音叠起来会被无谓地压小一半。
+    """
+    n = max(len(layer) for layer in layers)
+    out = array.array("h", [0]) * n
+    for layer in layers:
+        for i, v in enumerate(layer):
+            out[i] += v
+    peak = max(abs(v) for v in out) if n else 0
+    if peak > 32767:
+        k = 32767.0 / peak
+        for i in range(n):
+            out[i] = int(out[i] * k)
+    return out
+
+
 # ---------------------------------------------------------------- 音效定义
 # 音量都留了余量（amp 0.35~0.5）：mixer 的全局音量再乘一次，
 # 单个音效就顶到 1.0 的话，玩家把音量拉满会削波。
@@ -148,6 +178,17 @@ def _s_glide():
     return _sweep(760.0, 420.0, 0.18, amp=0.20, decay=9.0, noise=0.6)
 
 
+@_synth("rock_warn")
+def _s_rock_warn():
+    # 落石预警：石头在头顶裂开的那一声。
+    # 两层叠：先 60ms 的"咔"（纯噪声、极快衰减）说明"哪一块"，再挂一条
+    # 0.42 秒的低频隆隆说明"它要下来了"。只有低频的话，在 BGM 和脚步声
+    # 里根本听不见；只有那声"咔"又太像踩到树枝，听不出是头顶的事。
+    crack = _sweep(1500.0, 380.0, 0.06, amp=0.22, decay=26.0, noise=1.0)
+    rumble = _sweep(110.0, 54.0, 0.42, amp=0.30, decay=5.0, noise=0.55)
+    return _mix(crack, rumble)
+
+
 @_synth("death")
 def _s_death():
     # 长一点的下扫（0.38s），压得比死亡定格（0.45s）短一点点：
@@ -174,6 +215,55 @@ def _s_ui():
     return _sweep(1400.0, 1400.0, 0.035, amp=0.18, decay=30.0)
 
 
+# ---------------------------------------------------------------- 循环音
+# 和上面那些一次性音效不同：循环音的验收标准是"接得上自己"。
+# 首尾收到 0 在这里反而是错的——那会在每圈的接缝处留下 200ms 的静音。
+
+# 风垫在所有音效下面，峰值压到满量程的 19% 左右。
+# 再响一点，滑翔那几秒里金币声、落地声全部被盖住。
+WIND_LOOP_PEAK = 6200
+WIND_LOOP_DUR = 1.6            # 秒。太短会听出"周期性"，太长白白吃内存
+WIND_LOOP_FADE = 0.12          # 接缝交叉淡化的长度
+
+
+@_loop("wind")
+def _l_wind():
+    """滑翔风：低通噪声 + 慢速起伏，首尾交叉淡化成无缝的一圈。
+
+    为什么不用 _sweep：风没有音高走向，它是"一片"持续的噪声。所以要自己
+    做三步——① 一阶低通把白噪声压成"呼呼"而不是"沙沙"（系数越小越闷）；
+    ② 2 个周期的慢 LFO 让它起伏，听着像伞面在气流里抖；③ 多生成 120ms
+    的尾巴叠回开头，让结尾的波形正好接上开头的波形。
+
+    第 ③ 步是循环音的全部难点：不做的话每 1.6 秒"咔"一下，比不播还糟，
+    而且这种周期性爆音最容易被当成"游戏卡了"。
+    """
+    n = int(SAMPLE_RATE * WIND_LOOP_DUR)
+    nf = int(SAMPLE_RATE * WIND_LOOP_FADE)
+    total = n + nf
+    raw = []
+    rnd = 20250101
+    lp = 0.0
+    for i in range(total):
+        t = i / float(SAMPLE_RATE)
+        rnd = (rnd * 1103515245 + 12345) & 0x7FFFFFFF
+        lp += 0.12 * (((rnd / 1073741823.0) - 1.0) - lp)
+        # 2 个整周期的起伏：相位在 t=DUR 与 t=0 相同，接缝处不会突然变响
+        lfo = 0.72 + 0.28 * math.sin(2.0 * math.pi * 2.0 * t / WIND_LOOP_DUR)
+        raw.append(lp * lfo)
+    # 归一化：一阶低通会把幅度压得很小（RMS 约 0.14），不归一化就得靠
+    # 调用方猜音量。固定峰值之后，音量就只剩 self.volume 一个旋钮。
+    peak = max(abs(v) for v in raw) or 1.0
+    k = (WIND_LOOP_PEAK / 32767.0) / peak
+    out = array.array("h", [0]) * n
+    for i in range(nf):
+        f = i / float(nf)
+        out[i] = int((raw[n + i] * (1.0 - f) + raw[i] * f) * k * 32767.0)
+    for i in range(nf, n):
+        out[i] = int(raw[i] * k * 32767.0)
+    return out
+
+
 # ---------------------------------------------------------------- 运行时
 class Audio(object):
     """音效播放器。App 持有一个，场景通过 app.audio 调用。
@@ -191,6 +281,7 @@ class Audio(object):
         self.enabled = bool(enabled)
         self._sounds = {}
         self._last = {}
+        self._loops = {}
         self._error = ""
         if self.enabled and self.volume > 0.0:
             self._init_mixer()
@@ -245,7 +336,10 @@ class Audio(object):
 
     def _build(self, name):
         try:
-            samples = _SYNTH[name]()
+            fn = _SYNTH.get(name) or _LOOPS.get(name)
+            if fn is None:
+                return None
+            samples = fn()
             snd = pygame.mixer.Sound(buffer=samples.tobytes())
             snd.set_volume(self.volume)
             self._sounds[name] = snd
@@ -256,6 +350,52 @@ class Audio(object):
             self.available = False
             return None
 
+    # ------------------------------------------------------------ 循环音
+    # 循环音（目前只有滑翔风）走单独的一条路：它要一个专属声道 + loops=-1。
+    LOOP_FADE_MS = 220
+
+    def loop(self, name, on):
+        """开关一个循环音。``on`` 是"这一刻该不该响"，可以每帧调用。
+
+        为什么接口是一个每帧喂进去的布尔值，而不是 start/stop 成对：
+        成对调用总有人漏掉一半——暂停、切场景、死亡定格、结算面板，
+        漏一个就是"风一直响"。让"该不该响"变成幂等的事实，就漏不掉。
+
+        返回"现在是否在响"（自检与调试用）。
+        """
+        ch = self._loops.get(name)
+        if not on or not self.available or self.muted or self.volume <= 0.0:
+            if ch is not None:
+                ch.fadeout(self.LOOP_FADE_MS)
+                del self._loops[name]
+            return False
+        if ch is not None and ch.get_busy():
+            return True
+        if name not in _LOOPS:
+            return False
+        snd = self._sounds.get(name)
+        if snd is None:
+            snd = self._build(name)
+            if snd is None:
+                return False
+        snd.set_volume(self.volume)
+        ch = snd.play(loops=-1, fade_ms=self.LOOP_FADE_MS)
+        if ch is None:                    # 声道全被占满了
+            return False
+        self._loops[name] = ch
+        return True
+
+    def stop_loops(self):
+        """把所有循环音淡出。切场景时调用——新场景未必会调 loop()。"""
+        for ch in self._loops.values():
+            ch.fadeout(self.LOOP_FADE_MS)
+        self._loops = {}
+
+    @property
+    def looping(self):
+        """正在响的循环音名字，自检用。"""
+        return sorted(self._loops.keys())
+
     # ------------------------------------------------------------ 设置
     def set_volume(self, ratio):
         self.volume = _clamp01(ratio)
@@ -264,6 +404,10 @@ class Audio(object):
         # 玩家按 M 静音的状态也解开，下次进游戏突然有声音。
         for snd in self._sounds.values():
             snd.set_volume(self.volume)
+        # 循环音在响却被拉成 0：真的把它掐掉，别指望 vol=0 的声音自己安静
+        # （有些驱动会把它当成"未定义"，反而漏出一点底噪）。
+        if self.volume <= 0.0:
+            self.stop_loops()
         if self.volume > 0.0 and self.enabled and not self.available \
                 and not self.muted:
             # 玩家从 0 拉回来：这时候才值得再试一次 init（可能刚插上耳机）
@@ -272,6 +416,10 @@ class Audio(object):
     def toggle_mute(self):
         """M 键：静音开关。返回静音后的状态，给 toast 用。"""
         self.muted = not self.muted
+        if self.muted:
+            # 静音不只是"以后别播"：正在响的循环音必须当场停掉，否则玩家
+            # 按了 M 还在听风，只会以为这个键坏了。
+            self.stop_loops()
         return self.muted
 
     @property
@@ -297,3 +445,13 @@ def synth_peek(name):
 
 def synth_names():
     return sorted(_SYNTH.keys())
+
+
+def loop_peek(name):
+    """给自检用：直接合成一次循环音样本，不依赖音频设备。"""
+    fn = _LOOPS.get(name)
+    return None if fn is None else fn()
+
+
+def loop_names():
+    return sorted(_LOOPS.keys())
