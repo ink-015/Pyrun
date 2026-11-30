@@ -946,7 +946,10 @@ class World(object):
                     self._spawn_rock(req)
         if self.rocks:
             for r in self.rocks:
-                r.update(dt, player)
+                if r.update(dt, player) == "land":
+                    # 落地音和预警音走同一条通道：世界只报事实（"这块砸到
+                    # 地了"），场景决定要不要发声音、发什么声音。
+                    self.pending_sfx.append("rock_land")
             if any(r.dead for r in self.rocks):
                 # 只在真的有石头碎完时才重建列表，避免每帧新建对象
                 self.rocks = [r for r in self.rocks if not r.dead]

@@ -232,6 +232,10 @@ class FallingRock(object):
                 self.y = self.ground_y
                 self.state = "shatter"
                 self.shard = config.ROCK_SHARD_TIME
+                # 砸到地面这一帧报一次 "land"：音效与碎屑是同一个时刻的
+                # 两件事，分开算就会出现"石头碎了但没声"或反过来的错位。
+                # 只在状态切换那一帧返回，碎屑期不会每帧重复报。
+                return "land"
             return None
         self.shard -= dt
         if self.shard <= 0.0:

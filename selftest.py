@@ -3784,9 +3784,37 @@ def test_m10_2_sfx(app):
     _check(u"风不是一条静音", rms > 500, u"rms=%.0f" % rms)
 
     rock = audio_mod.synth_peek("rock_warn")
-    _check(u"落石预警 0.3~0.6 秒",
-           0.30 <= len(rock) / float(audio_mod.SAMPLE_RATE) <= 0.60,
+    # 预警音只负责"开裂"那一下。它必须明显短于"出现到落地"的那段间隔
+    # （0.9 秒预警 + 下落），拖长了就等于把落地的时间感提前，
+    # 玩家会以为石头已经砸下来了，抬头找的时候才发现还在头顶。
+    _check(u"落石预警 0.20~0.35 秒",
+           0.20 <= len(rock) / float(audio_mod.SAMPLE_RATE) <= 0.35,
            u"%.2fs" % (len(rock) / float(audio_mod.SAMPLE_RATE)))
+
+    _check(u"落地音进了音效表", "rock_land" in audio_mod.synth_names(),
+           u"%s" % (u"、".join(audio_mod.synth_names()),))
+    land = audio_mod.synth_peek("rock_land")
+    dur_land = len(land) / float(audio_mod.SAMPLE_RATE)
+    _check(u"落地音 0.25~0.45 秒", 0.25 <= dur_land <= 0.45,
+           u"%.2fs" % dur_land)
+
+    # "咔"和"咚"必须是两个能分辨的东西。亮度＝相邻样本差分的均值/峰值，
+    # 便宜但足够：高频/噪声为主的音亮，低频为主的不亮。两个都 loud 没用，
+    # 玩家听成一个"咔咚"就分不出"要来了"和"已经砸了"。
+    def _brightness(samples):
+        peak = max(abs(v) for v in samples) or 1
+        step = sum(abs(samples[i + 1] - samples[i])
+                   for i in range(len(samples) - 1)) / float(len(samples) - 1)
+        return step / peak
+
+    b_warn = _brightness(rock)
+    b_land = _brightness(land)
+    _check(u"落地音比预警更沉（亮度低一档）",
+           b_land < b_warn * 0.8, u"%.4f vs %.4f" % (b_land, b_warn))
+    _check(u"落地音比预警更响",
+           max(abs(v) for v in land) > max(abs(v) for v in rock) * 1.2,
+           u"peak %d vs %d" % (max(abs(v) for v in land),
+                               max(abs(v) for v in rock)))
 
     # ---- 播放层：没有声卡时也是空操作 ----
     off = audio_mod.Audio(enabled=False)
@@ -3842,6 +3870,45 @@ def test_m10_2_sfx(app):
                u"%s" % (w.pending_sfx,))
         _check(u"同一次不会被播两遍",
                rec.played.count("rock_warn") == 1, u"%s" % (rec.played,))
+
+        # ---- 落地音：只在砸到地面那一帧报一次 ----
+        # 前面那块石头是砸在玩家头上的，清干净再来。天花板裂缝是节拍器
+        # （不看玩家、到点就掉），所以这里不能让世界跑几百帧去等——只把
+        # 一块石头摆到地面上一两像素，让它下一帧就砸。
+        w.reset_traps()
+        ground = w.ground_y_below(scene.player.x + 260.0, 40.0)
+        if ground is None:
+            ground = 600.0
+
+        def _rock_about_to_land():
+            r = enemy.FallingRock(scene.player.x + 260.0, 40.0, ground)
+            r.state = "fall"
+            r.y = ground - 2.0
+            r.vy = config.ROCK_FALL_SPEED
+            return r
+
+        r0 = _rock_about_to_land()
+        _check(u"砸到地面那一帧报 land", r0.update(DT) == "land",
+               u"state=%s" % r0.state)
+        _check(u"碎裂期不会每帧重复报",
+               r0.update(DT) is None and r0.state == "shatter",
+               u"state=%s" % r0.state)
+
+        # 世界这一层要把它转成待播的事实，且只转一次
+        w.rocks.append(_rock_about_to_land())
+        w.update(DT, None)
+        got = list(w.take_sfx())
+        _check(u"世界把落地报成 rock_land",
+               got.count("rock_land") == 1, u"%s" % (got,))
+        w.update(DT, None)
+        _check(u"落地音不会每帧重复",
+               "rock_land" not in w.take_sfx(), u"第二帧安静")
+
+        # 取到的事实会被场景原样播出去（和预警音走同一条路）
+        w.pending_sfx.append("rock_land")
+        scene.update(DT)
+        _check(u"落地音被场景播了出去", "rock_land" in rec.played,
+               u"播了 %s" % (rec.played,))
 
         # ---- 滑翔风：由"这一刻在不在滑翔"推出来 ----
         p = scene.player
