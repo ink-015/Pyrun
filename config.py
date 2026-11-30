@@ -6,15 +6,29 @@
 """
 
 import os
+import sys
 
 # ---------- 路径 ----------
-BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+# 两种运行方式要分成两个根目录：
+#   源码运行 —— 素材、存档、截图都在项目目录里。
+#   打包运行（PyInstaller）—— 素材被解到 sys._MEIPASS（只读），而存档和
+#   录屏必须落在 exe 旁边：玩家会去那里找，安装目录也未必可写。
+# 合成一个 BASE_DIR 会踩两种坑：素材路径指向 exe 旁边（找不到），或者存
+# 档写进临时解包目录（关掉就没了，每次启动都像新玩家）。
+FROZEN = bool(getattr(sys, "frozen", False))
+if FROZEN:
+    BASE_DIR = getattr(sys, "_MEIPASS",
+                       os.path.dirname(os.path.abspath(sys.executable)))
+    USER_DIR = os.path.dirname(os.path.abspath(sys.executable))
+else:
+    BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+    USER_DIR = BASE_DIR
 ASSET_DIR = os.path.join(BASE_DIR, "assets")
 IMAGE_DIR = os.path.join(ASSET_DIR, "images")
 AUDIO_DIR = os.path.join(ASSET_DIR, "audio")
 LEVEL_DIR = os.path.join(BASE_DIR, "levels")
-DOCS_DIR = os.path.join(BASE_DIR, "docs")
-SAVE_PATH = os.path.join(BASE_DIR, "save.json")
+DOCS_DIR = os.path.join(USER_DIR, "docs")
+SAVE_PATH = os.path.join(USER_DIR, "save.json")
 
 # ---------- 窗口 ----------
 TITLE = "火柴人跑酷"

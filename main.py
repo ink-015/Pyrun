@@ -27,6 +27,7 @@ M3 内容：关卡文件（world.py + levels/l1.txt）、相机跟随、HUD 与�
     （游戏内 F9 开录 / 再按收工，直接落一个 docs/rec/*.mp4；没有 cv2 的
       环境落 PNG 序列，事后跑 tools/encode_rec.py 合成）
     python main.py --level l2      直接进入指定关卡（文件名不含 .txt）
+    python main.py --paths         只打印素材/存档/录屏路径并退出（打包后排查用）
     python main.py --smoke-assets  渲染 M0 素材验证画面并截图
     python main.py --smoke-anim    按游戏内比例摊开所有角色帧，核对锚点
     python main.py --smoke-run     连续截取跑动帧拼成一条，判断动作连贯性
@@ -338,7 +339,40 @@ def draw_toast(surface, text):
         y += img.get_height() - 4
 
 
+def report_paths():
+    """打印四个关键路径，然后退出（``--paths``）。
+
+    打包之后"我的存档在哪"会变成最常见的问题：exe 旁边、临时目录、
+    还是 AppData？答案取决于跑的是源码还是 exe，而且只有这里说得清。
+    顺便充当打包冒烟测试：路径对了，素材就一定找得到。
+    """
+    print(" 运行方式 : %s" % ("打包 exe" if config.FROZEN else "源码"))
+    print(" 素材根   : %s" % config.BASE_DIR)
+    print(" 用户根   : %s" % config.USER_DIR)
+    print(" 存档     : %s" % config.SAVE_PATH)
+    print(" 录制/截图: %s" % config.DOCS_DIR)
+    ok = True
+    for p in (config.ASSET_DIR, config.LEVEL_DIR):
+        if not os.path.isdir(p):
+            print(" [缺失] %s" % p)
+            ok = False
+    try:                                   # 装到 Program Files 时这里会失败
+        os.makedirs(config.DOCS_DIR, exist_ok=True)
+        probe = os.path.join(config.DOCS_DIR, ".write_probe")
+        with open(probe, "wb") as fh:
+            fh.write(b"ok")
+        os.remove(probe)
+        print(" 可写     : 是")
+    except (IOError, OSError) as exc:
+        print(" 可写     : 否（%s）" % exc)
+        ok = False
+    return 0 if ok else 1
+
+
 def main():
+    if "--paths" in sys.argv:
+        return report_paths()
+
     pygame.init()
     pygame.display.set_caption(config.TITLE)
     screen = compat.make_display((config.WIDTH, config.HEIGHT))

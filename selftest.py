@@ -4305,6 +4305,53 @@ def test_m10_5_saw(app):
         app.audio = real_audio
 
 
+# ---------------------------------------------------------------- M11 打包
+
+def test_m11_paths(app):
+    """路径分离：素材根只读、用户根可写，两者绝不能是同一个假设。
+
+    打包后的坑不在游戏逻辑里，全在路径上：素材指到 exe 旁边就是"找不到
+    levels"，存档写进 _MEIPASS 就是"每次启动都像新玩家"。自检跑在源码模
+    式，验的是这个结构本身——FROZEN 为假时两根必须重合，两个可写路径都
+    必须挂在 USER_DIR 下，素材与关卡目录必须真的存在。
+    """
+    _section(u"M11 路径与打包")
+    expect_frozen = bool(getattr(sys, "frozen", False))
+    _check(u"FROZEN 与运行方式一致", config.FROZEN == expect_frozen,
+           u"config=%s 实际=%s" % (config.FROZEN, expect_frozen))
+    if expect_frozen:
+        # 打包后素材根 = 解包目录（只读），用户根 = exe 所在目录（可写）。
+        # 这两条要是并成一个，就是"存档写进临时目录、关掉就没"。onedir
+        # 下两者恰好是同一个文件夹（onefile 才分家），所以只验各自的定
+        # 义，不硬要求它们不相等。
+        ok = (config.BASE_DIR == getattr(sys, "_MEIPASS", config.BASE_DIR)
+              and config.USER_DIR == os.path.dirname(
+                  os.path.abspath(sys.executable)))
+    else:
+        ok = config.USER_DIR == config.BASE_DIR
+    _check(u"两个根按运行方式分开", ok,
+           u"BASE=%s USER=%s" % (config.BASE_DIR, config.USER_DIR))
+
+    def _under(path, root):
+        path = os.path.normcase(os.path.normpath(path))
+        root = os.path.normcase(os.path.normpath(root))
+        return path == root or path.startswith(root + os.sep)
+
+    _check(u"存档挂在用户根下", _under(config.SAVE_PATH, config.USER_DIR),
+           config.SAVE_PATH)
+    _check(u"录屏/截图挂在用户根下", _under(config.DOCS_DIR, config.USER_DIR),
+           config.DOCS_DIR)
+    _check(u"素材与关卡都在素材根下",
+           _under(config.ASSET_DIR, config.BASE_DIR)
+           and _under(config.LEVEL_DIR, config.BASE_DIR), config.BASE_DIR)
+    _check(u"素材与关卡目录存在",
+           os.path.isdir(config.ASSET_DIR) and os.path.isdir(config.LEVEL_DIR),
+           u"%s" % config.BASE_DIR)
+    _check(u"存档路径的文件名没被改掉",
+           os.path.basename(config.SAVE_PATH) == "save.json",
+           config.SAVE_PATH)
+
+
 # ---------------------------------------------------------------- 入口
 
 def run(app):
@@ -4393,6 +4440,7 @@ def _run_all(app):
     test_m10_2_sfx(app)
     test_m10_4_trap_sfx(app)
     test_m10_5_saw(app)
+    test_m11_paths(app)
     test_level_parse()
     test_level_errors()
     test_level_audit()
