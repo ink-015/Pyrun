@@ -3755,6 +3755,22 @@ class _BlankScene(scenes.Scene):
     name = "blank"
 
 
+class _Spot(object):
+    """只有位置、没有物理的"玩家"。
+
+    机关的触发判定全都只看 ``player.rect``（距离、重叠），所以测机关音效
+    不需要一个真的 Player——真的那个还得喂输入、跑物理，反而引入噪声。
+    """
+
+    def __init__(self, x, y=0.0):
+        self.rect = pygame.Rect(int(x) - 19, int(y), 38, 56)
+        self.vy = 0.0
+
+    def stands_on(self, rect, tol=0.0):
+        """机关的判定只会问"站没站在上面"；假人一律不站。"""
+        return False
+
+
 def test_m10_2_sfx(app):
     _section(u"M10.2 落石预警 · 滑翔风循环")
 
@@ -3974,6 +3990,154 @@ def test_m10_2_sfx(app):
         app.audio = real_audio
 
 
+def _onsets(samples, hi=0.45, lo=0.12, win=110):
+    """数一段波形里有几次"起音"。
+
+    先取 5ms 滑动窗口的峰值当包络再判，不能直接看样本：纯噪声波形在同一
+    声里就会来回穿过阈值几十次，数出来是 99 而不是 3。包络才是"响没响"。
+    用来验证"咔哒咔哒咔哒"真的是三下——只看时长和峰值，三下合成一条连续
+    波形时这些指标一模一样。
+    """
+    env = []
+    for i in range(0, len(samples), win):
+        chunk = samples[i:i + win]
+        env.append(max(abs(v) for v in chunk))
+    peak = max(env) or 1
+    n = 0
+    armed = True
+    for v in env:
+        a = v / float(peak)
+        if armed and a >= hi:
+            n += 1
+            armed = False
+        elif not armed and a <= lo:
+            armed = True
+    return n
+
+
+def test_m10_4_trap_sfx(app):
+    _section(u"M10.4 机关音效 · 只有附近才听得见")
+
+    # ---- 样本层：四个新声音 ----
+    names = audio_mod.synth_names()
+    for name in ("spike_warn", "spike_hit", "hammer_whoosh", "wall_rise"):
+        _check(u"%s 进了音效表" % name, name in names,
+               u"%d 种" % len(names))
+
+    warn = audio_mod.synth_peek("spike_warn")
+    hit = audio_mod.synth_peek("spike_hit")
+    _check(u"落刺预警是三下（不是一声长响）",
+           _onsets(warn) == 3, u"数到 %d 次起音" % _onsets(warn))
+    _check(u"落刺扎地比预警重",
+           max(abs(v) for v in hit) > max(abs(v) for v in warn) * 1.5,
+           u"peak %d vs %d" % (max(abs(v) for v in hit),
+                               max(abs(v) for v in warn)))
+
+    whoosh = audio_mod.synth_peek("hammer_whoosh")
+    peak_w = max(abs(v) for v in whoosh)
+    # 起音必须软：0.07 秒淡入之后才到峰值，前 30 个样本（1.4ms）该接近 0。
+    _check(u"摆锤风声是「呼」不是「啪」（起音温柔）",
+           max(abs(v) for v in whoosh[:30]) < peak_w * 0.15,
+           u"头 %d / 峰值 %d" % (max(abs(v) for v in whoosh[:30]), peak_w))
+
+    wall = audio_mod.synth_peek("wall_rise")
+    _check(u"突墙升起 0.2~0.3 秒",
+           0.20 <= len(wall) / float(audio_mod.SAMPLE_RATE) <= 0.30,
+           u"%.2fs" % (len(wall) / float(audio_mod.SAMPLE_RATE)))
+
+    # ---- 远近：闸在世界这一层 ----
+    w6 = world.World.load(L6)
+    near = _Spot(1000.0)
+    edge = _Spot(1000.0 + config.TRAP_SFX_RANGE)
+    far = _Spot(1000.0 + config.TRAP_SFX_RANGE + 1.0)
+    _check(u"身边的声音听得见", w6.sfx_audible(1000.0, near) is True)
+    _check(u"刚好到边界还听得见", w6.sfx_audible(1000.0, edge) is True)
+    _check(u"再远一格就听不见", w6.sfx_audible(1000.0, far) is False)
+    _check(u"没有玩家时按听得见处理",
+           w6.sfx_audible(0.0, None) is True, u"脱机测试与截图")
+
+    w6.pending_sfx = []
+    _check(u"远处的机关进不了队列",
+           w6.report_sfx("wall_rise", 5000.0, near) is False
+           and w6.pending_sfx == [], u"%s" % (w6.pending_sfx,))
+    _check(u"近处的机关进了队列",
+           w6.report_sfx("wall_rise", 1010.0, near) is True
+           and w6.pending_sfx == ["wall_rise"], u"%s" % (w6.pending_sfx,))
+
+    # ---- 第四关：站在起点不该听见落石区的声音 ----
+    # 三处裂缝是节拍器（不看玩家、到点就掉），铺在关卡后半段。
+    # 玩家在起点时它们照样在投石，但一声音都不该传过来。
+    quiet = world.World.load(L4)
+    heard_quiet = 0
+    for _ in range(int(20.0 / DT)):
+        quiet.update(DT, _Spot(64.0))
+        heard_quiet += list(quiet.take_sfx()).count("rock_warn")
+    _check(u"起点附近 20 秒一次落石声都听不到",
+           heard_quiet == 0 and quiet.rock_count >= 12,
+           u"听到 %d 次 / 投了 %d 块" % (heard_quiet, quiet.rock_count))
+
+    loud = world.World.load(L4)
+    heard_loud = 0
+    for _ in range(int(20.0 / DT)):
+        loud.update(DT, _Spot(2600.0))
+        heard_loud += list(loud.take_sfx()).count("rock_warn")
+    _check(u"站进落石区就听得见（闸不能把这儿也掐了）",
+           heard_loud >= 12, u"听到 %d 次" % heard_loud)
+
+    # ---- 事件层：三个机关各报各的 ----
+    spike = enemy.DropSpike(500.0, 100.0, 320.0)
+    ev = spike.update(DT, _Spot(510.0))
+    _check(u"落刺一开始抖就报 spike_warn",
+           ev == ("sfx", "spike_warn", 500.0), u"%s" % (ev,))
+    later = []
+    for _ in range(120):
+        e = spike.update(DT, _Spot(510.0))
+        if e:
+            later.append(e)
+        if spike.state == "hold":
+            break
+    _check(u"扎到地面才报 spike_hit（下落途中不响）",
+           [e[1] for e in later] == ["spike_hit"], u"%s" % (later,))
+
+    pen = enemy.Pendulum(500.0, 200.0, phase=0.0)
+    pen.reset()
+    swings = []
+    for _ in range(240):                   # 4 秒 ≈ 一个来回多
+        e = pen.update(DT, None)
+        if e:
+            swings.append(e)
+    _check(u"摆锤一个来回响两声（过最低点各一次）",
+           len(swings) == 2, u"%d 声" % len(swings))
+    _check(u"风声跟着锤子走（不超过摆臂长）",
+           all(abs(e[2] - 500.0) <= config.PENDULUM_ARM for e in swings),
+           u"%s" % ([round(e[2]) for e in swings],))
+
+    riser = enemy.RisingWall(500.0, 400.0)
+    ev = riser.update(DT, _Spot(560.0))
+    _check(u"突墙升起时报 wall_rise",
+           ev == ("sfx", "wall_rise", 500.0), u"%s" % (ev,))
+
+    # ---- 世界把 ("sfx", ...) 转成待播事实（不能当投石请求去解包）----
+    class _SfxTrap(object):
+        def __init__(self, x):
+            self.x = x
+
+        def update(self, dt, player):
+            return ("sfx", "wall_rise", self.x)
+
+    w = world.World.load(L6)
+    w.enemies.append(_SfxTrap(1000.0))
+    w.pending_sfx = []
+    w.update(DT, _Spot(1020.0))
+    _check(u"机关的音效事实被世界收下",
+           "wall_rise" in w.take_sfx(), u"收下了")
+    w.enemies[-1] = _SfxTrap(1000.0)
+    w.pending_sfx = []
+    w.update(DT, _Spot(9000.0))
+    _check(u"远处的机关事实被世界丢掉",
+           "wall_rise" not in w.take_sfx(), u"丢掉了")
+
+
 # ---------------------------------------------------------------- 入口
 
 def run(app):
@@ -4060,6 +4224,7 @@ def _run_all(app):
     test_m10_left_wall(app)
     test_m10_fx(app)
     test_m10_2_sfx(app)
+    test_m10_4_trap_sfx(app)
     test_level_parse()
     test_level_errors()
     test_level_audit()

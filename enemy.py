@@ -711,9 +711,17 @@ class Pendulum(object):
         self.angle = config.PENDULUM_AMP * math.sin(self.phase)
 
     def update(self, dt, player=None):
+        prev = self.angle
         self.t += dt
         self.angle = config.PENDULUM_AMP * math.sin(
             self.t * config.PENDULUM_SPEED + self.phase)
+        # 摆到最低点（过中点）才是它最快、也最该被听见的一瞬间。
+        # 用符号翻转判断而不是"接近 0"：正弦在最低点的角速度最大，
+        # 一帧能走过好几度，拿阈值卡会漏。一次往返响两声，1.85 秒一次，
+        # 不会变成背景噪音（而且离得远的声音本来就会被世界那层筛掉）。
+        if (prev > 0.0 and self.angle < 0.0) or \
+                (prev < 0.0 and self.angle > 0.0):
+            return ("sfx", "hammer_whoosh", self.bob()[0])
         return None
 
     def bob(self):
@@ -947,6 +955,10 @@ class DropSpike(object):
                 self.state = "warn"
                 self.timer = config.SPIKE_WARN
                 self.cooldown = config.SPIKE_COOLDOWN
+                self.inside = near
+                # "咔嗒"两声：这是"别停在这根刺下面"唯一的听觉线索。
+                # 刺抖 0.45 秒、扎下来 0.55 秒，光靠看很容易在跑动中错过。
+                return ("sfx", "spike_warn", self.cx)
             self.inside = near
             return None
 
@@ -963,6 +975,9 @@ class DropSpike(object):
                 self.tip = self.ground_y
                 self.state = "hold"
                 self.timer = config.SPIKE_HOLD
+                # "锃"：刺头钉进地面的那一下。和预警的"咔嗒"分开，
+                # 玩家才分得清"要来了"和"已经扎下来了"。
+                return ("sfx", "spike_hit", self.cx)
         elif self.state == "hold":
             if self.timer <= 0.0:
                 self.state = "retract"
@@ -1069,15 +1084,6 @@ class RisingWall(object):
         self.armed = True
         self.t = 0.0
 
-    def __init__(self, cx, floor_y):
-        self.cx = float(cx)
-        self.floor_y = float(floor_y)
-        self.h = 0.0
-        self.state = "idle"      # idle → rise → hold → retract → wait
-        self.timer = 0.0
-        self.armed = True
-        self.t = 0.0
-
     # ---- 运行期 ----
     def reset(self):
         self.h = 0.0
@@ -1151,7 +1157,9 @@ class RisingWall(object):
                 return None
             self.state = "rise"
             self.armed = False
-            return None
+            # "咕咚"一记闷响：墙是突然从地里长出来的，没有声音的话，
+            # 玩家第一次遇到只会觉得自己莫名其妙被挡住了。
+            return ("sfx", "wall_rise", self.cx)
 
         if self.state == "rise":
             self.h += config.WALL_H / config.WALL_RISE * dt

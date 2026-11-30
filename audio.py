@@ -111,6 +111,15 @@ def _seq(notes, dur_each, amp=0.4, decay=9.0, wave="sine"):
     return out
 
 
+def _shift(layer, sec):
+    """在波形前面垫一段静音，用来把两声"咔嗒"错开。
+
+    _mix 只能让所有层从 0 时刻同时开始；要做出"机械一下一下动"的节奏，
+    必须能把后一声往后推。垫静音比给 _sweep 加起始时间参数简单得多。
+    """
+    return array.array("h", [0]) * int(SAMPLE_RATE * sec) + layer
+
+
 def _mix(*layers):
     """几条等长（或不等长）波形直接相加，超出的部分按最长的那条算。
 
@@ -187,8 +196,8 @@ def _s_rock_warn():
     #
     # 松动声别再拖长：落到地面还有近一秒，拖到 0.42 秒就等于把"落地"的
     # 时间感提前了，玩家会以为石头已经砸下来了。
-    crack = _sweep(1500.0, 380.0, 0.06, amp=0.22, decay=26.0, noise=1.0)
-    loose = _sweep(120.0, 62.0, 0.26, amp=0.24, decay=9.0, noise=0.5)
+    crack = _sweep(1500.0, 380.0, 0.06, amp=0.14, decay=26.0, noise=1.0)
+    loose = _sweep(120.0, 62.0, 0.26, amp=0.14, decay=9.0, noise=0.5)
     return _mix(crack, loose)
 
 
@@ -198,13 +207,57 @@ def _s_rock_land():
     # 四层：25ms 的撞击（给"砸"的那一下）、极低频主体（重量感）、
     # 240→110Hz 的"胸腔层"（笔记本小喇叭放不出 48Hz，全靠这一层才听得见）、
     # 最后一小段碎石噪声（说明它碎在你脚边）。
-    # 这里必须是全游戏最沉的一个音：它要和上面那声"咔"拉开距离，
-    # 也要在 BGM 的低频下听得出来。
-    hit = _sweep(700.0, 250.0, 0.025, amp=0.20, decay=32.0, noise=0.5)
-    body = _sweep(110.0, 48.0, 0.32, amp=0.38, decay=7.5, noise=0.10)
-    chest = _sweep(240.0, 108.0, 0.20, amp=0.16, decay=8.0, noise=0.15)
-    grit = _sweep(380.0, 200.0, 0.10, amp=0.07, decay=13.0, noise=0.7)
+    # 它必须是全游戏最沉、最响的一个音：要压过上面那声"咔"
+    # （试玩反馈："第一声轻一些，第二声重一些"），也要在 BGM 的低频下听得出来。
+    hit = _sweep(700.0, 250.0, 0.025, amp=0.22, decay=32.0, noise=0.5)
+    body = _sweep(110.0, 48.0, 0.32, amp=0.42, decay=7.5, noise=0.10)
+    chest = _sweep(240.0, 108.0, 0.20, amp=0.20, decay=8.0, noise=0.15)
+    grit = _sweep(380.0, 200.0, 0.10, amp=0.09, decay=13.0, noise=0.7)
     return _mix(hit, body, chest, grit)
+
+
+@_synth("spike_warn")
+def _s_spike_warn():
+    # 天花板的刺在顶上抖："咔哒、咔哒、咔哒"三下。
+    # 三声而不是一声：这个机关要玩家"别停在这儿"，一声轻响在跑动中太容易
+    # 错过；三声连成一小串，像棘轮在滑，才够得上"它已经在动了"。
+    tick = _sweep(2400.0, 1500.0, 0.035, amp=0.20, decay=38.0, noise=0.85)
+    tick2 = _sweep(2100.0, 1300.0, 0.035, amp=0.16, decay=38.0, noise=0.85)
+    tick3 = _sweep(1900.0, 1200.0, 0.032, amp=0.12, decay=40.0, noise=0.85)
+    return _mix(tick, _shift(tick2, 0.070), _shift(tick3, 0.140))
+
+
+@_synth("spike_hit")
+def _s_spike_hit():
+    # 刺头钉进地面："锃"。
+    # 金属味来自两个**不成谐波比**的衰减音（1400 与 2100，比值 1.5 而不是
+    # 2.0）：石头和木头的碰撞不会这样叠，一听就是铁。
+    impact = _sweep(1200.0, 500.0, 0.030, amp=0.16, decay=32.0, noise=0.7)
+    ring = _sweep(1400.0, 1380.0, 0.16, amp=0.13, decay=11.0)
+    ring2 = _sweep(2100.0, 2060.0, 0.10, amp=0.07, decay=16.0)
+    body = _sweep(140.0, 80.0, 0.12, amp=0.12, decay=10.0, noise=0.2)
+    return _mix(impact, ring, ring2, body)
+
+
+@_synth("hammer_whoosh")
+def _s_hammer_whoosh():
+    # 带刺铁球扫过最低点："呼——"。
+    # attack 特意放到 70ms：这东西是"从远处扫过来、再扫回去"，不是"啪"
+    # 一下；起音太硬会听成"撞上什么了"，反而误导玩家。
+    return _sweep(420.0, 130.0, 0.28, amp=0.21, decay=3.4, attack=0.07,
+                  noise=0.62)
+
+
+@_synth("wall_rise")
+def _s_wall_rise():
+    # 突墙从地里长出来："咕——咚"。
+    # 前 0.14 秒是石屑摩擦的上冲（频率往上走，像被顶出来），后面一记闷响
+    # 表示"立住了"。没有这一声，玩家第一次遇到只会觉得莫名其妙被一堵墙
+    # 挡住，而不知道是自己触发的。
+    scrape = _sweep(90.0, 170.0, 0.14, amp=0.20, decay=4.0, attack=0.02,
+                    noise=0.55)
+    stop = _sweep(120.0, 70.0, 0.14, amp=0.18, decay=12.0, noise=0.35)
+    return _mix(scrape, _shift(stop, 0.10))
 
 
 @_synth("death")

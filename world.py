@@ -942,14 +942,21 @@ class World(object):
         if self.enemies:
             for e in self.enemies:
                 req = e.update(dt, player)
-                if req:
-                    self._spawn_rock(req)
+                if not req:
+                    continue
+                # 机关的事件统一走返回值，不持有 mixer、不持有世界：
+                # ("drop", x, y) / ("twin", ...) 是投石请求，
+                # ("sfx", 名字, x) 是"我这儿发生了件该出声的事"。
+                if req[0] == "sfx":
+                    self.report_sfx(req[1], req[2], player)
+                else:
+                    self._spawn_rock(req, player)
         if self.rocks:
             for r in self.rocks:
                 if r.update(dt, player) == "land":
                     # 落地音和预警音走同一条通道：世界只报事实（"这块砸到
                     # 地了"），场景决定要不要发声音、发什么声音。
-                    self.pending_sfx.append("rock_land")
+                    self.report_sfx("rock_land", r.x, player)
             if any(r.dead for r in self.rocks):
                 # 只在真的有石头碎完时才重建列表，避免每帧新建对象
                 self.rocks = [r for r in self.rocks if not r.dead]
@@ -1156,14 +1163,18 @@ class World(object):
                 return u"撞在突墙的刺上"
         return None
 
-    def _spawn_rock(self, req):
+    def _spawn_rock(self, req, player=None):
         # 预警音在这里发一次：石头一出现就响，玩家还有 0.9 秒挪开。
         # 等到真的落下再响，等于告诉玩家"你已经死了"。
-        self.pending_sfx.append("rock_warn")
+        # 远的那几块不响：第四关的裂缝是节拍器，铺满整关，全响就是背景噪音。
         if req[0] == "twin":
             # 二连石：两块同一帧"预订"，但预警长短不同。远的那块影子收得
             # 更快，于是玩家会先看见它要落——这正是这一招的提示。
             _, (xa, ya), (xb, yb) = req
+            # 预警音跟着**离玩家近的那一块**：两块相隔不到两格，报一次够用，
+            # 报两次在音效层也会被 40ms 节流挡掉一条。
+            near = xa if self.sfx_audible(xa, player) else xb
+            self.report_sfx("rock_warn", near, player)
             for x, y, warn in ((xa, ya, config.TWIN_WARN_A),
                                (xb, yb, config.TWIN_WARN_B)):
                 ground = self.ground_y_below(x, y)
@@ -1173,6 +1184,7 @@ class World(object):
                 self.rock_count += 1
             return
         _, x, y = req
+        self.report_sfx("rock_warn", x, player)
         ground = self.ground_y_below(x, y)
         if ground is None:
             # 落点下面是水或深渊：石头一路掉到地图底再碎，玩家本来也会死
@@ -1211,6 +1223,29 @@ class World(object):
         out = tuple(self.pending_sfx)
         self.pending_sfx = []
         return out
+
+    def sfx_audible(self, x, player):
+        """这个位置的声音现在该不该进耳朵。
+
+        只看玩家和音源的横坐标。``player`` 为 None（加载后先画一帧、脱机
+        测试）时按"听得见"处理：这时候没有"谁在听"可判断，把声音吞掉反而
+        会让测试和截图里的表现和真实游戏不一致。
+        """
+        if player is None:
+            return True
+        return abs(player.rect.centerx - x) <= config.TRAP_SFX_RANGE
+
+    def report_sfx(self, name, x, player):
+        """机关报一条待播的声音；远近由这里统一裁决。
+
+        机关自己不知道玩家在哪，也不该知道——它们只管报"我这儿发生了
+        什么"。闸放在世界这一层：这里的每个机关都在动，但只有附近的那几
+        个该被听见。
+        """
+        if not self.sfx_audible(x, player):
+            return False
+        self.pending_sfx.append(name)
+        return True
 
     def collect(self, player_rect):
         """拾取与玩家碰撞盒相交的金币，返回本次吃到的个数。"""
