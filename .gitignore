@@ -21,6 +21,8 @@ save.corrupt.json
 docs/rec/
 *.mp4
 *.gif
+# 例外：结题归档用的 1080p 演示视频（42 MB，随报告一起留存）
+!docs/演示视频-1080p.mp4
 
 # 打包产物与打包用的虚拟环境：几十 MB 的二进制，谁需要谁自己构建
 dist/
